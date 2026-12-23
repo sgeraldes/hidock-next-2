@@ -3823,11 +3823,17 @@ export class JensenDevice {
     }
   }
 
-  async connectBluetoothDevice(timeout = 10): Promise<{ result: string } | null> {
-    if (!this.isP1Device()) return null
+  /**
+   * Connect to earphones by MAC address (`AA:BB:CC:DD:EE:FF` or dash-separated).
+   * Run a Bluetooth scan first; the reply only acknowledges the request, so poll
+   * getBluetoothStatus() for the actual connection state.
+   */
+  async connectBluetoothDevice(mac: string, timeout = 10): Promise<{ result: string } | null> {
+    if (!this.isP1Device() || !/^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i.test(mac)) return null
+    const address = mac.split(/[:-]/).map(octet => parseInt(octet, 16))
     try {
       return await this.sendCommand<{ result: string } | null>(
-        new JensenMessage(CMD.BLUETOOTH_CMD).body([1]), timeout, 'connectBluetoothDevice')
+        new JensenMessage(CMD.BLUETOOTH_CMD).body([0, ...address]), timeout, 'connectBluetoothDevice')
     } catch {
       return null
     }
@@ -3837,7 +3843,7 @@ export class JensenDevice {
     if (!this.isP1Device()) return null
     try {
       return await this.sendCommand<{ result: string } | null>(
-        new JensenMessage(CMD.BLUETOOTH_CMD).body([0]), timeout, 'disconnectBluetoothDevice')
+        new JensenMessage(CMD.BLUETOOTH_CMD).body([1]), timeout, 'disconnectBluetoothDevice')
     } catch {
       return null
     }
