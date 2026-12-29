@@ -229,7 +229,10 @@ vi.mock('../recorded-audio-state', () => ({
 
 const mockRemoteJob = vi.fn(async () => ({ text: mockAsrText, language: 'es', segments: [] }))
 vi.mock('../remote-worker-jobs', () => ({ runRemoteWorkerJob: () => mockRemoteJob() }))
-vi.mock('../remote-job-checkpoints', () => ({ remoteJobCheckpoints: () => ({}) }))
+vi.mock('../remote-job-checkpoints', () => ({
+  remoteJobCheckpoints: () => ({}),
+  listRecoverableRemoteJobs: () => []
+}))
 vi.mock('../model-host-transport', () => ({
   modelHostFetch: vi.fn(async () => new Response(JSON.stringify({
     protocolVersion: 1, stages: ['transcription'],

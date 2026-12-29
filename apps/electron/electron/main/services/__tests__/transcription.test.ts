@@ -321,7 +321,10 @@ vi.mock('../remote-worker-jobs', () => ({
     ...(await mockRemoteJob(input)), model: input.model
   })
 }))
-vi.mock('../remote-job-checkpoints', () => ({ remoteJobCheckpoints: () => ({}) }))
+vi.mock('../remote-job-checkpoints', () => ({
+  remoteJobCheckpoints: () => ({}),
+  listRecoverableRemoteJobs: () => []
+}))
 vi.mock('../model-host-transport', () => ({
   modelHostFetch: vi.fn(async () => new Response(JSON.stringify({
     protocolVersion: 1, stages: ['transcription'],
@@ -927,11 +930,18 @@ describe('Transcription Service', () => {
       queueOne('rec-restore', writeMpegClip('restore.wav', 30))
       mockGetRecordingById.mockReturnValue({ id: 'rec-restore', filename: 'restore.wav', file_path: joinPath(clipDir, 'restore.wav'), transcription_status: 'pending', status: 'pending' })
       const database = await import('../database')
-      vi.mocked(database.queryOne).mockReturnValueOnce({ id: 'prior-transcript' })
+      const transcriptLookup = 'SELECT id FROM transcripts WHERE recording_id = ? LIMIT 1'
       mockIsRecordingEligible.mockReturnValue(false)
-      await runQueueUntil(() => {
-        expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-restore', 'complete')
+      await vi.mocked(database.queryOne).withImplementation((sql, params) =>
+        sql === transcriptLookup && params?.[0] === 'rec-restore' ? { id: 'prior-transcript' } : undefined,
+      async () => {
+        await runQueueUntil(() => {
+          expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-restore', 'complete')
+        })
       })
+      expect(database.queryOne).toHaveBeenCalledWith(transcriptLookup, ['rec-restore'])
+      expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-restore', 'cancelled', 'Source no longer eligible')
+      expect(mockInsertTranscript).not.toHaveBeenCalled()
       expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
     })
 

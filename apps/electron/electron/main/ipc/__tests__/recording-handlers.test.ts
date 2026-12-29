@@ -23,6 +23,7 @@ vi.mock('../../services/database', () => ({
   getTrashedRecordings: vi.fn(),
   getRecordingsForMeeting: vi.fn(),
   getMeetingById: vi.fn(),
+  getOwnedProcessingRuns: vi.fn(() => new Map()),
   updateRecordingDuration: vi.fn(),
   backfillRecordingDurations: vi.fn(),
   classifyLowValueCaptures: vi.fn(),
@@ -130,6 +131,18 @@ vi.mock('../../services/transcription', () => ({
   cancelAllTranscriptions: vi.fn(),
   processQueueManually: vi.fn().mockResolvedValue(undefined),
   markUserPriority: vi.fn()
+}))
+
+vi.mock('../../services/transcription-activity', () => ({
+  getActiveTranscriptions: vi.fn(() => [])
+}))
+
+vi.mock('../../services/provider-checkpoints', () => ({
+  clearProviderCheckpoints: vi.fn()
+}))
+
+vi.mock('../../services/remote-job-checkpoints', () => ({
+  requestRemoteJobRestart: vi.fn()
 }))
 
 // ADV40-2 (round-42) — recordings:getCandidates gates the recording id through
@@ -964,7 +977,7 @@ describe('Recording IPC Handlers', () => {
 
       vi.mocked(getActiveTranscriptions).mockReturnValueOnce([recordingId])
       const active = await handlers['recordings:reprocessWith'](null, { recordingId, provider: 'remote-worker' })
-      expect(active.success).toBe(false)
+      expect(active).toEqual({ success: false, error: 'Cancel the active transcription before requesting a new one.' })
       expect(addToQueue).not.toHaveBeenCalled()
       expect(clearProviderCheckpoints).not.toHaveBeenCalled()
 
@@ -985,6 +998,7 @@ describe('Recording IPC Handlers', () => {
       const result = await handlers['transcription:retry'](null, recordingId)
 
       expect(result).toEqual({ success: true, queueItemId: 'retry-queue-item' })
+      expect(addToQueue).toHaveBeenCalledWith(recordingId, undefined, { ownerRequested: true })
       expect(clearProviderCheckpoints).not.toHaveBeenCalled()
       expect(requestRemoteJobRestart).toHaveBeenCalledWith(recordingId)
     })
