@@ -39,7 +39,7 @@ For example, with an already installed tool-capable Ollama model, run from a sep
 
 ~~~powershell
 $env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:11434'
-$env:ANTHROPIC_API_KEY = 'local'
+$env:ANTHROPIC_API_KEY = [guid]::NewGuid().ToString()
 $env:DISABLE_NONESSENTIAL_TRAFFIC = '1'
 $env:ENABLE_TOOL_SEARCH = 'false'
 claude --bare --strict-mcp-config --mcp-config .\hidock-mcp.json --no-session-persistence --allowed-tools 'mcp__hidock__*' --model '<installed-model>' -p '<prompt>'

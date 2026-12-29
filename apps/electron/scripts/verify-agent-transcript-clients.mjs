@@ -270,7 +270,7 @@ try {
   if (client === 'claude') {
     Object.assign(env, {
       CLAUDE_CONFIG_DIR: cliHome, ANTHROPIC_BASE_URL: base,
-      ANTHROPIC_API_KEY: 'local-fixture', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      ANTHROPIC_API_KEY: randomUUID(), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       DISABLE_NONESSENTIAL_TRAFFIC: '1', ENABLE_TOOL_SEARCH: 'false', DISABLE_PROMPT_CACHING: '1',
     })
     const config = join(cliHome, 'mcp.json')
@@ -278,7 +278,7 @@ try {
     args = ['--bare', '--strict-mcp-config', '--mcp-config', config, '--no-session-persistence',
       '--allowed-tools', 'mcp__hidock__*', '--model', 'claude-sonnet-4-6', '-p', prompt]
   } else if (client === 'codex') {
-    Object.assign(env, { CODEX_HOME: cliHome, HIDOCK_QA_MODEL_KEY: 'local-fixture' })
+    Object.assign(env, { CODEX_HOME: cliHome, HIDOCK_QA_MODEL_KEY: randomUUID() })
     await writeFile(join(cliHome, 'config.toml'), [
       'model = "gpt-5.4"', 'model_provider = "fixture"', 'web_search = "disabled"',
       'approval_policy = "never"', 'sandbox_mode = "read-only"', 'check_for_update_on_startup = false',
@@ -299,7 +299,7 @@ try {
       model: 'fixture/local',
       providers: { fixture: {
         package: '@opencode/ai/providers/openai-compatible',
-        settings: { baseURL: base + '/v1', apiKey: 'local-fixture' },
+        settings: { baseURL: base + '/v1', apiKey: randomUUID() },
         models: { local: { modelID: 'local', name: 'Local fixture', toolCall: true } },
       } },
       mcp: { servers: { hidock: { type: 'local', command, codemode: false, environment: { HIDOCK_AGENT_PROFILE: profile } } } },

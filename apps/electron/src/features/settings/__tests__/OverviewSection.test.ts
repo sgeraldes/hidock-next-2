@@ -1,11 +1,12 @@
+import { SAVED_SECRET } from '../../../shared/secret-fields'
 import { describe, it, expect } from 'vitest'
 import { jevStatus, transcriptionReady } from '../OverviewSection'
 
 describe('Overview transcription tile', () => {
   it('requires a Gemini key and keeps a saved worker pairing unconfirmed', () => {
     expect(transcriptionReady({ provider: 'gemini', geminiApiKey: '' } as never)).toBe(false)
-    expect(transcriptionReady({ provider: 'gemini', geminiApiKey: 'fixture-key' } as never)).toBe(true)
-    expect(transcriptionReady({ provider: 'remote-worker', modelHostUrl: 'http://localhost:8766', modelHostToken: 'fixture-key' } as never)).toBe(false)
+    expect(transcriptionReady({ provider: 'gemini', geminiApiKey: SAVED_SECRET } as never)).toBe(true)
+    expect(transcriptionReady({ provider: 'remote-worker', modelHostUrl: 'http://localhost:8766', modelHostToken: SAVED_SECRET } as never)).toBe(false)
   })
 })
 

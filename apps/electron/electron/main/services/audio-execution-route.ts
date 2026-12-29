@@ -16,13 +16,11 @@ export async function resolveAudioRoute(input: {
   }
   if (isRetiredTranscriptionProvider(input.provider)) throw new Error('This transcription provider has been retired. Choose a provider in Settings.')
   if (input.provider !== 'remote-worker') throw new Error('Unsupported transcription provider')
-  let selected: string
-  let host: string | undefined
   let lastValidatedDevice: string | undefined
   if (!input.base || !input.token) throw new Error('Pair a remote worker before using remote transcription')
   const url = new URL(input.base)
   if (url.username || url.password || url.search || url.hash) throw new Error('Worker URL must not contain credentials, query or fragment')
-  host = url.host
+  const host = url.host
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
     throw new Error('Remote transcription requires HTTPS outside loopback')
   }
@@ -31,7 +29,7 @@ export async function resolveAudioRoute(input: {
   }, fetchFn)
   if (!response.ok) throw new Error(`Worker capability check failed (HTTP ${response.status})`)
   const caps = await response.json()
-  selected = input.remoteAsrModel || caps.defaultAsrModel
+  const selected: string = input.remoteAsrModel || caps.defaultAsrModel
   if (caps.protocolVersion !== 1 || !caps.stages?.includes('transcription') || !caps.models?.includes(selected) ||
       !(REMOTE_ASR_MODELS as readonly string[]).includes(selected)) throw new Error('The worker has not advertised the selected ASR engine')
   const engine = caps.engines?.find((item: { model: string }) => item.model === selected)
