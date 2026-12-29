@@ -53,6 +53,7 @@ function pendingCaptureIds(limit: number, sinceDays: number): string[] {
         AND COALESCE(kc.quality_source, '') != 'user'
         AND COALESCE(r.personal, 0) = 0
         AND r.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM agent_transcription_privacy a WHERE a.recording_id = r.id)
         AND t.full_text IS NOT NULL AND TRIM(t.full_text) != ''
         AND (r.duration_seconds IS NULL OR r.duration_seconds >= ${lowValueMaxSeconds()})
         AND r.date_recorded >= ?

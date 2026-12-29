@@ -62,6 +62,7 @@ import { liveNotePath } from './realtime-recorder'
 import { languageFor } from './transcription-language'
 import { resolveRemoteWorkerLanguage } from './remote-worker-language'
 import { isFeatureEnabled } from './feature-gate'
+import { isPrivateAgentRecording, markAgentRecordingPrivate, privateAgentEngineSteps, privateAgentTranscriptionRefusal } from './agent-transcription-privacy'
 import {
   addToQueue,
   getRecordingById,
@@ -836,16 +837,16 @@ let targetedRecordingIds = new Set<string>()
 /** Admit only named, eligible recordings without an existing transcript.
  * This lane never performs retry/stale bookkeeping or dequeues unrelated work.
  */
-export function submitTargetedTranscriptions(recordingIds: string[], provider?: string, requestId?: string): { jobs: Array<{ recordingId: string; queueItemId?: string; status: string }>; replayed?: boolean } {
+export function submitTargetedTranscriptions(recordingIds: string[], provider?: string, requestId?: string, options: { privateAgent?: boolean } = {}): { jobs: Array<{ recordingId: string; queueItemId?: string; status: string }>; replayed?: boolean } {
   if (!isFeatureEnabled('transcription')) throw new Error('Transcription feature is disabled')
   const ids = [...new Set(recordingIds)]
   if (!ids.length || ids.length > 10) throw new Error('Supply between 1 and 10 recording IDs')
   const configuredProvider = getConfig().transcription.provider || 'gemini'
   const selectedProvider = provider ?? configuredProvider
   if (!requestId || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) throw new Error('requestId (1..100 letters, digits, underscore or hyphen) required')
-  const fingerprint = requestFingerprint(ids, provider ?? 'configured')
+  const fingerprint = requestFingerprint(ids, options.privateAgent ? 'agent-private' : provider ?? 'configured')
   if (!isTranscriptionProvider(selectedProvider)) throw new Error('Unsupported transcription provider')
-  if (selectedProvider === 'gemini' && !resolveGeminiApiKey()) throw new Error('Gemini API key not configured')
+  if (!options.privateAgent && selectedProvider === 'gemini' && !resolveGeminiApiKey()) throw new Error('Gemini API key not configured')
   // Validate the complete request before admitting any new row. API admission
   // cannot use the ownerRequested value-classification bypass from manual UI.
   for (const id of ids) {
@@ -870,6 +871,7 @@ export function submitTargetedTranscriptions(recordingIds: string[], provider?: 
     }
     const active = existing.find(item => item.recording_id === recordingId && ['pending', 'processing'].includes(item.status))
     if (active) {
+      if (options.privateAgent && !isPrivateAgentRecording(recordingId)) throw new Error('Recording is already processing outside agent privacy rules')
       if ((active.provider ?? undefined) !== provider) throw new Error('Recording already queued with a different provider')
       // A `processing` row with the processor idle is orphaned: the directed
       // run only picks pending rows, so answering 202 would transcribe nothing.
@@ -884,6 +886,10 @@ export function submitTargetedTranscriptions(recordingIds: string[], provider?: 
     saveTargetedReceipt(requestId, { fingerprint, jobs })
     return { jobs }
   }
+  if (options.privateAgent) {
+    const refusal = privateAgentTranscriptionRefusal(getConfig().transcription)
+    if (refusal) throw new Error(refusal)
+  }
   if (queuePaused) throw new Error('Transcription queue is paused')
   if (isProcessing || getActiveTranscriptions().length > 0) throw new Error('Transcription processor is busy; retry later')
   const processId = `targeted_${Date.now()}_${Math.random().toString(36).slice(2)}`
@@ -892,6 +898,7 @@ export function submitTargetedTranscriptions(recordingIds: string[], provider?: 
     runInTransaction(() => {
       for (const job of jobs) {
         if (job.status !== 'new') continue
+        if (options.privateAgent) markAgentRecordingPrivate(job.recordingId)
         job.queueItemId = addToQueue(job.recordingId, provider)
         if (!job.queueItemId) throw new Error('Recording admission was refused')
         job.status = 'pending'
@@ -2162,7 +2169,7 @@ export async function reanalyzeFailedTranscripts(
       // in the SAME synchronous step immediately before the provider call (the
       // post-await check at line ~1536 gates only the PERSIST, which cannot
       // un-send). Fail-closed isRecordingEligible ⇒ skip the provider call.
-      if (!isRecordingEligible(row.recording_id)) {
+      if (!isRecordingEligible(row.recording_id) || isPrivateAgentRecording(row.recording_id)) {
         console.log(`[Reanalyze] Recording ${row.recording_id} excluded before provider call — skipped`)
         continue
       }
@@ -2653,6 +2660,12 @@ async function transcribeThroughEngineChain(
   }
   const settings = chainForRequest(chainSettingsFromConfig(config), explicitProvider)
   const canonicalId = getRecordingById(recordingId)?.id ?? resolveRecordingId(recordingId)?.id ?? recordingId
+  if (isPrivateAgentRecording(canonicalId)) {
+    const refusal = privateAgentTranscriptionRefusal(config)
+    if (refusal) throw new Error(refusal)
+    settings.chain = privateAgentEngineSteps(settings.chain)
+    if (!settings.chain.length) throw new Error('Add the paired Remote Worker to the HiDock transcription chain before retrying.')
+  }
   const filename = getRecordingById(canonicalId)?.filename ?? canonicalId
   const ids = idsFor(canonicalId)
   // A recording that stops being eligible between attempts (marked personal,
@@ -2931,6 +2944,13 @@ Meeting ${i + 1}: "${m.subject}"
   const normalizedMonoPath = preparedLegacy?.tracks.length === 1 ? preparedLegacy.tracks[0].path : recording.file_path
   const stepRoute = routeOverride ? engineRouteInput(routeOverride) : null
   const cachedTranscript = readStageCheckpoint<RawTranscriptionResult>(recordingId, 'transcription', fingerprint)
+  const privateAgent = isPrivateAgentRecording(recordingId)
+  if (privateAgent) {
+    const refusal = privateAgentTranscriptionRefusal(config.transcription)
+    if (refusal) throw new Error(refusal)
+    const provider = cachedTranscript?.provider ?? stepRoute?.provider ?? providerOverride ?? config.transcription.provider
+    if (provider !== 'remote-worker') throw new Error('This recording requires the paired HiDock Model Host.')
+  }
   const completedJobReceipt = cachedTranscript?.remoteQuality?.completionReceipt as
     { kind?: string; hostJobId?: string; localRecordingId?: string } | undefined
   if (completedJobReceipt?.kind === 'completed-remote-job-import-v1' &&
@@ -3424,6 +3444,15 @@ Do not create speaker turns outside these intervals except for up to 1.5 seconds
   savedTranscripts.add(recordingId)
   // Persisting may make the recording ineligible through its integrity verdict.
   if (!stillWanted(recordingId, ownerRequested)) return { status: 'cancelled' }
+  if (privateAgent) {
+    // The ordinary acoustic safety and ASR stages have completed. Optional
+    // analysis, identity, wiki and RAG stages can disclose transcript content.
+    syncTrustVerdicts(recordingId, { announce: false })
+    updateRecordingTranscriptionStatus(recordingId, 'complete')
+    updateRecordingStatus(recordingId, 'complete')
+    progressCallback?.('complete', 100)
+    return { status: 'completed', producedBy: `transcript by ${rawTranscript.provider}` }
+  }
   const hasGeminiAnalysis = !!resolveGeminiApiKey() && !transcriptUntrusted
   const analysisProvider = hasGeminiAnalysis ? 'gemini' : 'hidock-next'
   const analysisModel = hasGeminiAnalysis ? (config.chat?.geminiModel || CURRENT_GEMINI_CHAT_MODEL) : null
@@ -4204,6 +4233,10 @@ async function transcribeWithRemoteWorker(recordingId: string, path: string,
   provider: RawTranscriptionResult['provider'], model: string, shouldContinue: () => boolean,
   channelMap?: RemoteAudioChannelMap, activeChannels?: Array<0 | 1>): Promise<RawTranscriptionResult> {
   const config = getConfig().transcription
+  if (isPrivateAgentRecording(recordingId)) {
+    const refusal = privateAgentTranscriptionRefusal(config)
+    if (refusal) throw new Error(refusal)
+  }
   const requestedLanguage = config.language?.trim() || 'auto'
   const result = await runRemoteWorkerJob({ recordingId, path, base: config.modelHostUrl || '', token: config.modelHostToken || '',
     model, stage: 'transcription', language: requestedLanguage,

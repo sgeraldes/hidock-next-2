@@ -4,11 +4,13 @@ import { join } from 'path'
 import { tmpdir } from 'os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { importExternalRecording } from '../external-recording-import'
-import { getRecordingById, getRecordingByFilename, insertRecording } from '../database'
+import { getRecordingById, getRecordingByFilename, insertRecording, runInTransaction } from '../database'
+import { markAgentRecordingPrivate } from '../agent-transcription-privacy'
 import { getRecordingsPath } from '../file-storage'
 import { queueTranscriptionIfEnabled } from '../transcription'
 
-vi.mock('../database', () => ({ getRecordingById: vi.fn(), getRecordingByFilename: vi.fn(), insertRecording: vi.fn(), updateRecordingDuration: vi.fn() }))
+vi.mock('../database', () => ({ getRecordingById: vi.fn(), getRecordingByFilename: vi.fn(), insertRecording: vi.fn(), updateRecordingDuration: vi.fn(), runInTransaction: vi.fn() }))
+vi.mock('../agent-transcription-privacy', () => ({ markAgentRecordingPrivate: vi.fn() }))
 vi.mock('../file-storage', () => ({ getRecordingsPath: vi.fn() }))
 vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('../transcription', () => ({ queueTranscriptionIfEnabled: vi.fn() }))
@@ -41,6 +43,20 @@ describe('shared external-file import', () => {
     vi.mocked(queueTranscriptionIfEnabled).mockClear()
     vi.mocked(getRecordingByFilename).mockReturnValue({ id: 'retry', transcription_status: 'complete' } as never)
     expect(importExternalRecording(source, { preserveFilename: true }).success).toBe(true)
+    expect(queueTranscriptionIfEnabled).not.toHaveBeenCalled()
+  })
+
+  it('creates a private agent recording inside one transaction without auto-queueing', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'agent-import-test-')); folders.push(folder)
+    const source = join(folder, 'clip.wav')
+    writeFileSync(source, 'audio')
+    vi.mocked(getRecordingsPath).mockReturnValue(folder)
+    vi.mocked(getRecordingById).mockReturnValue({ id: 'agent-fixture' } as never)
+    vi.mocked(runInTransaction).mockImplementation(operation => operation())
+    expect(importExternalRecording(source, { agentRecordingId: 'agent-fixture' }).success).toBe(true)
+    expect(runInTransaction).toHaveBeenCalledOnce()
+    expect(insertRecording).toHaveBeenCalledWith(expect.objectContaining({ id: 'agent-fixture', transcription_status: 'none' }))
+    expect(markAgentRecordingPrivate).toHaveBeenCalledWith('agent-fixture')
     expect(queueTranscriptionIfEnabled).not.toHaveBeenCalled()
   })
 })

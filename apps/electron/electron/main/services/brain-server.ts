@@ -28,6 +28,8 @@ import { randomUUID, timingSafeEqual } from 'crypto'
 import type { TraceEvent, TraceCandidate } from './retrieval-traces'
 import type { BrainKind } from './brain-lock'
 import type { BrainScope } from './brain-agent-access'
+import { runAgentMcp, supportsAgentMcpVersion, type AgentTranscriptionTools } from './agent-mcp'
+import { isTranscriptionProvider } from '../../../src/shared/transcription-providers'
 
 export interface BrainQueries {
   meetingsSince(since: string): unknown[]
@@ -50,6 +52,8 @@ export interface BrainServerOptions {
   queries: BrainQueries
   /** Optional explicit grants. Absent by default; never creates credentials. */
   authenticateAgent?: (token: string) => readonly BrainScope[] | null
+  /** MCP uses the app owner's ephemeral profile credential. */
+  agentTranscription?: AgentTranscriptionTools
   /** Called on every accepted request; the headless process uses it to stay alive. */
   onRequest?: () => void
   /** Headless only: asked to finish and exit because the app has taken over. */
@@ -91,6 +95,7 @@ export interface RunningBrainServer {
 
 const ROUTES = [
   'GET /health',
+  'POST /mcp',
   'GET /capabilities',
   'GET /meetings?since=<iso>',
   'GET /meetings/<id>/recordings',
@@ -122,6 +127,7 @@ const ROUTES = [
 function availableRoutes(options: BrainServerOptions): string[] {
   return ROUTES.filter((route) =>
     (options.kind === 'service' || route !== 'POST /step-down') &&
+    (route !== 'POST /mcp' || (options.kind === 'app' && Boolean(options.agentTranscription))) &&
     (Boolean(options.contextGraph) || !route.includes('/context-graph')) &&
     (Boolean(options.backend) || !route.includes('/backend/')) &&
     (Boolean(options.transcription) || !route.includes('/transcriptions')) &&
@@ -134,7 +140,9 @@ class RequestError extends Error {
 }
 
 async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new RequestError(415, 'application/json is required')
+  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+    throw new RequestError(415, 'application/json is required')
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let bytes = 0
@@ -196,6 +204,33 @@ function bearer(req: IncomingMessage): string {
   return header.startsWith('Bearer ') ? header.slice('Bearer '.length) : ''
 }
 
+async function serveAgentMcp(req: IncomingMessage, res: ServerResponse, tools: AgentTranscriptionTools): Promise<void> {
+  // Local native clients send no Origin. A browser must not use profile credentials.
+  if (req.headers.origin !== undefined) return send(res, 403, { error: 'browser origins are not accepted' })
+  if (req.method !== 'POST') {
+    res.writeHead(405, { allow: 'POST', 'cache-control': 'no-store' })
+    res.end()
+    return
+  }
+  const version = req.headers['mcp-protocol-version']
+  if (version !== undefined && (typeof version !== 'string' || !supportsAgentMcpVersion(version))) {
+    return send(res, 400, { error: 'unsupported MCP protocol version' })
+  }
+  try {
+    const message = await jsonBody(req)
+    const response = runAgentMcp(message, tools)
+    if (response) return send(res, 200, response)
+    res.writeHead(202, { 'cache-control': 'no-store' })
+    res.end()
+  } catch (error) {
+    if (error instanceof RequestError) {
+      const code = error.message === 'invalid JSON' ? -32700 : -32600
+      return send(res, error.status, { jsonrpc: '2.0', id: null, error: { code, message: error.message } })
+    }
+    return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } })
+  }
+}
+
 /** A date-like `since` bound: an ISO date or timestamp, nothing else. */
 function sinceParam(url: URL): string | null {
   const since = url.searchParams.get('since') ?? ''
@@ -226,6 +261,14 @@ export function startBrainServer(options: BrainServerOptions): Promise<RunningBr
       parts = url.pathname.split('/').filter(Boolean).map((p) => decodeURIComponent(p))
     } catch {
       return send(res, 400, { error: 'malformed request path' })
+    }
+    // Handle MCP ahead of any retrieval tracing, generic errors or scope routing.
+    if (url.pathname === '/mcp') {
+      if (!owner) return send(res, 403, { error: 'profile credential required' })
+      if (options.kind !== 'app' || !options.agentTranscription) {
+        return send(res, 503, { error: 'Open HiDock Next, wait for its library to finish loading, and retry.' })
+      }
+      return serveAgentMcp(req, res, options.agentTranscription)
     }
     const method = req.method ?? 'GET'
     const q = options.queries
@@ -288,8 +331,8 @@ export function startBrainServer(options: BrainServerOptions): Promise<RunningBr
           const body = await jsonBody(req)
           const ids = idsParam(body.recordingIds)
           if (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(body.requestId)) throw new RequestError(400, 'requestId (1..100 letters, digits, underscore or hyphen) required')
-          if (body.provider !== undefined && !['gemini', 'local-asr', 'vibevoice'].includes(String(body.provider))) throw new RequestError(400, 'unsupported provider')
-          return send(res, 202, options.transcription.submit(ids, body.provider as string | undefined, body.requestId))
+          if (body.provider !== undefined && !isTranscriptionProvider(body.provider)) throw new RequestError(400, 'unsupported provider')
+          return send(res, 202, options.transcription.submit(ids, body.provider, body.requestId))
         }
         if (parts.length === 1 && method === 'GET') return send(res, 200, options.transcription.status(idsParam((url.searchParams.get('ids') ?? '').split(','))))
         if (parts.length === 3 && parts[2] === 'cancel' && method === 'POST') {

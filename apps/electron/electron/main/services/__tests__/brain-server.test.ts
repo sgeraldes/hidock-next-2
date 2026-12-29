@@ -38,12 +38,13 @@ afterEach(async () => {
 function call(
   port: number,
   path: string,
-  opts: { method?: string; token?: string | null; host?: string; body?: unknown; rawBody?: string } = {}
+  opts: { method?: string; token?: string | null; host?: string; origin?: string; body?: unknown; rawBody?: string } = {}
 ): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
     const headers: Record<string, string> = { host: opts.host ?? `127.0.0.1:${port}` }
     const token = opts.token === undefined ? TOKEN : opts.token
     if (token !== null) headers.authorization = `Bearer ${token}`
+    if (opts.origin !== undefined) headers.origin = opts.origin
     if (opts.body !== undefined || opts.rawBody !== undefined) headers['content-type'] = 'application/json'
     const req = request({ host: '127.0.0.1', port, path, method: opts.method ?? 'GET', headers }, (res) => {
       let text = ''
@@ -61,6 +62,46 @@ async function start(kind: 'app' | 'service', extra: Partial<Parameters<typeof s
   running = await startBrainServer({ kind, token: TOKEN, instanceId: 'inst-1', queries, ...extra })
   return { port: running.port, queries }
 }
+
+describe('agent transcription MCP over loopback HTTP', () => {
+  const handlers = {
+    search_recordings: vi.fn(() => ({ recordings: [] })),
+    read_transcript: vi.fn(() => ({ text: 'synthetic transcript' })),
+    request_transcription: vi.fn(() => { throw new Error('private path and credential') }),
+    get_transcription_status: vi.fn(() => ({ hasTranscript: true })),
+  }
+  const message = (method: string, params?: unknown) => ({ jsonrpc: '2.0', id: 0, method, params })
+
+  it('negotiates, lists, and calls tools with no retrieval traces or raw errors', async () => {
+    const recordTrace = vi.fn()
+    const { port } = await start('app', { agentTranscription: handlers, recordTrace })
+    const rpc = (method: string, params?: unknown) => call(port, '/mcp', { method: 'POST', body: message(method, params) })
+    expect((await rpc('initialize', { protocolVersion: '2025-06-18' })).body.result.protocolVersion).toBe('2025-06-18')
+    expect((await rpc('tools/list')).body.result.tools.map(({ name }: { name: string }) => name)).toEqual(Object.keys(handlers))
+    expect((await call(port, '/mcp', { method: 'POST', body: { jsonrpc: '2.0', method: 'notifications/initialized' } })).status).toBe(202)
+    expect((await rpc('tools/call', { name: 'read_transcript', arguments: { recordingId: 'fixture' } })).body).toMatchObject({
+      id: 0, result: { structuredContent: { text: 'synthetic transcript' } },
+    })
+    const failure = await rpc('tools/call', { name: 'request_transcription', arguments: { filename: 'fixture.wav' } })
+    expect(failure.body.result.isError).toBe(true)
+    expect(JSON.stringify(failure.body)).not.toContain('private path and credential')
+    expect(recordTrace).not.toHaveBeenCalled()
+  })
+
+  it('rejects missing credentials, browser origins, wrong hosts and headless service', async () => {
+    const { port } = await start('app', { agentTranscription: handlers })
+    const body = message('tools/list')
+    expect((await call(port, '/mcp', { method: 'POST', token: null, body })).status).toBe(401)
+    expect((await call(port, '/mcp', { method: 'POST', origin: 'https://example.test', body })).status).toBe(403)
+    expect((await call(port, '/mcp', { method: 'POST', host: 'example.test', body })).status).toBe(403)
+    expect((await call(port, '/mcp')).status).toBe(405)
+    await running?.close()
+    const service = await start('service', { agentTranscription: handlers })
+    const response = await call(service.port, '/mcp', { method: 'POST', body })
+    expect(response.status).toBe(503)
+    expect(response.body.error).toContain('Open HiDock Next')
+  })
+})
 
 describe('directed transcription', () => {
   it('bounds JSON, IDs and providers before admitting a directed job', async () => {

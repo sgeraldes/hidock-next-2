@@ -34,6 +34,7 @@ import { queryContextGraph, searchGraphNodes, queryProvenance } from './knowledg
 import type { BrainServerOptions } from './brain-server'
 import { submitTargetedTranscriptions, targetedTranscriptionStatus, cancelTargetedTranscription } from './transcription'
 import { backendRagStatus, backendRagChat, createBackendConversation, cancelBackendRag } from './backend-rag'
+import { createAgentTranscriptionTools } from './agent-transcription'
 
 /** How long to wait for a headless brain to finish and exit after asking. */
 const STEP_DOWN_WAIT_MS = 5000
@@ -129,7 +130,8 @@ export async function startAppBrain(options: {
 }): Promise<void> {
   if (server) return
   const mine = ++generation
-  lockPath = brainLockPath(app.getPath('userData'))
+  const profile = app.getPath('userData')
+  lockPath = brainLockPath(profile)
   const token = randomBytes(32).toString('hex')
   const instanceId = randomUUID()
   lock = null
@@ -142,6 +144,7 @@ export async function startAppBrain(options: {
     kind: 'app',
     token,
     instanceId,
+    agentTranscription: createAgentTranscriptionTools(profile),
     queries: brainQueries,
     recordingNow: recordingNow(options.getLiveRecording),
     contextGraph: {

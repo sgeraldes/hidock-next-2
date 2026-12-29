@@ -252,6 +252,7 @@ function eligibleFromWhere(): string {
        LEFT JOIN transcripts t ON t.recording_id = kc.source_recording_id
        LEFT JOIN recordings r ON r.id = kc.source_recording_id
       WHERE ${valueBackfillPrivacyWhere()}
+        AND NOT EXISTS (SELECT 1 FROM agent_transcription_privacy a WHERE a.recording_id = kc.source_recording_id)
         AND (
           (kc.quality_rating = 'unrated'
             AND NOT EXISTS (
@@ -305,10 +306,11 @@ function countEligibleCaptures(withEvaluation: boolean): number {
  * reverted, a future run picks the capture up with its counter untouched.
  */
 export function isCapturePrivacyBlocked(captureId: string): boolean {
-  const row = queryOne<{ personal: number; r_deleted: string | null; kc_deleted: string | null }>(
+  const row = queryOne<{ personal: number; r_deleted: string | null; kc_deleted: string | null; private_agent: number }>(
     `SELECT COALESCE(r.personal, 0) AS personal,
             r.deleted_at AS r_deleted,
-            kc.deleted_at AS kc_deleted
+            kc.deleted_at AS kc_deleted,
+            EXISTS (SELECT 1 FROM agent_transcription_privacy a WHERE a.recording_id = kc.source_recording_id) AS private_agent
        FROM knowledge_captures kc
        LEFT JOIN recordings r ON r.id = kc.source_recording_id
       WHERE kc.id = ?`,
@@ -316,7 +318,7 @@ export function isCapturePrivacyBlocked(captureId: string): boolean {
   )
   // Capture vanished mid-run (hard purge) — treat as blocked.
   if (!row) return true
-  return row.personal === 1 || row.r_deleted !== null || row.kc_deleted !== null
+  return row.personal === 1 || row.r_deleted !== null || row.kc_deleted !== null || row.private_agent === 1
 }
 
 // ---------------------------------------------------------------------------
