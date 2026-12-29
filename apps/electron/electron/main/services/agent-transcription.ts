@@ -16,6 +16,11 @@ import { submitTargetedTranscriptions } from './transcription'
 const STAGING_DIRECTORY = 'agent-audio'
 const MAX_AUDIO_BYTES = 128 * 1024 * 1024
 const SEARCH_SCAN_LIMIT = 1000
+const TRANSCRIPT_PAGE_BYTES = 1600
+const TRANSCRIPT_FRAGMENT_BYTES = 640
+
+type TranscriptCursor = { index: number; offset: number }
+type TranscriptSegment = { speaker: string | null; start: number | null; end: number | null; text: string }
 
 interface RecordingSummary {
   recordingId: string
@@ -60,7 +65,7 @@ function searchRecordings(args: Record<string, unknown>): Record<string, unknown
   }
 }
 
-function transcriptSegments(text: string, speakers: string | null | undefined): Array<Record<string, unknown>> {
+function transcriptSegments(text: string, speakers: string | null | undefined): TranscriptSegment[] {
   let stored: unknown
   try { stored = JSON.parse(speakers ?? 'null') } catch { stored = null }
   const rows: TimingSegment[] = Array.isArray(stored)
@@ -80,8 +85,99 @@ function transcriptSegments(text: string, speakers: string | null | undefined): 
   }))
 }
 
+function jsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
+/** Bound the encoded payload without cutting astral characters between pages. */
+function transcriptFragment(source: string, offset: number): string {
+  let end = offset
+  let bytes = 2 // JSON string delimiters
+  while (end < source.length) {
+    const width = (source.codePointAt(end) ?? 0) > 0xffff ? 2 : 1
+    bytes += jsonBytes(source.slice(end, end + width)) - 2
+    if (bytes > TRANSCRIPT_FRAGMENT_BYTES) break
+    end += width
+  }
+  return source.slice(offset, end)
+}
+
+function readCursor(value: unknown, revision: string): TranscriptCursor {
+  if (value === undefined) return { index: 0, offset: 0 }
+  const match = typeof value === 'string' && value.length <= 100 &&
+    /^p1\.([A-Za-z0-9_-]{43})\.(0|[1-9]\d{0,15})\.(0|[1-9]\d{0,15})$/.exec(value)
+  if (!match) throw new AgentToolError('Invalid transcript cursor. Use nextCursor from the previous page.')
+  if (match[1] !== revision) throw new AgentToolError('Transcript or part changed. Start this part again without a cursor.')
+  const index = Number(match[2])
+  const offset = Number(match[3])
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(offset)) {
+    throw new AgentToolError('Invalid transcript cursor. Use nextCursor from the previous page.')
+  }
+  return { index, offset }
+}
+
+function cursorToken(revision: string, cursor: TranscriptCursor): string {
+  return ['p1', revision, cursor.index, cursor.offset].join('.')
+}
+
+function isTextBoundary(text: string, offset: number): boolean {
+  return offset === 0 || offset >= text.length ||
+    !(text.charCodeAt(offset - 1) >= 0xd800 && text.charCodeAt(offset - 1) <= 0xdbff &&
+      text.charCodeAt(offset) >= 0xdc00 && text.charCodeAt(offset) <= 0xdfff)
+}
+
+function transcriptSegmentPage(
+  segments: TranscriptSegment[], cursor: TranscriptCursor, revision: string,
+): Record<string, unknown> {
+  const first = segments[cursor.index]
+  const firstSpeaker = first?.speaker ?? ''
+  if (
+    (!first && (segments.length > 0 || cursor.index !== 0 || cursor.offset !== 0)) ||
+    (cursor.offset !== 0 && (!first || cursor.offset >= firstSpeaker.length + first.text.length ||
+      !isTextBoundary(firstSpeaker, cursor.offset) ||
+      !isTextBoundary(first.text, Math.max(0, cursor.offset - firstSpeaker.length))))
+  ) {
+    throw new AgentToolError('Invalid transcript cursor. Use nextCursor from the previous page.')
+  }
+
+  let { index, offset } = cursor
+  let bytes = 2 // JSON array delimiters
+  const page = []
+  while (index < segments.length) {
+    const segment = segments[index]
+    const speaker = segment.speaker ?? ''
+    const speakerOffset = Math.min(offset, speaker.length)
+    const speakerFragment = transcriptFragment(speaker, speakerOffset)
+    const textOffset = Math.max(0, offset - speaker.length)
+    const text = speakerOffset + speakerFragment.length === speaker.length
+      ? transcriptFragment(segment.text, textOffset)
+      : ''
+    const nextOffset = speakerOffset + speakerFragment.length + textOffset + text.length
+    const segmentComplete = nextOffset === speaker.length + segment.text.length
+    const entry = {
+      index, start: segment.start, end: segment.end, speakerOffset, textOffset,
+      speaker: segment.speaker === null ? null : speakerFragment, text, segmentComplete,
+    }
+    bytes += jsonBytes(entry) + (page.length > 0 ? 1 : 0)
+    if (bytes > TRANSCRIPT_PAGE_BYTES) break
+    page.push(entry)
+    if (segmentComplete) {
+      index += 1
+      offset = 0
+    } else {
+      offset = nextOffset
+    }
+  }
+  return { segments: page, nextCursor: index < segments.length ? cursorToken(revision, { index, offset }) : null }
+}
+
 function readTranscript(args: Record<string, unknown>): Record<string, unknown> {
-  validateKeys(args, ['recordingId'])
+  validateKeys(args, ['recordingId', 'part', 'cursor'])
+  const part = args.part
+  if (part !== undefined && part !== 'text' && part !== 'segments') {
+    throw new AgentToolError('part must be text or segments.')
+  }
+  if (args.cursor !== undefined && part === undefined) throw new AgentToolError('Specify part with cursor.')
   const recordingId = recordingIdArg(args.recordingId)
   if (!isRecordingEligible(recordingId) || getRecordingById(recordingId)?.location === 'deleted') {
     throw new AgentToolError('Recording unavailable or ineligible.')
@@ -89,10 +185,39 @@ function readTranscript(args: Record<string, unknown>): Record<string, unknown> 
   const transcript = getTranscriptByRecordingId(recordingId)
   if (!transcript) throw new AgentToolError('No readable transcript yet. Use get_transcription_status to check the queue.')
 
-  return {
-    recordingId, transcriptId: transcript.id, text: transcript.full_text,
+  const identity = { recordingId, transcriptId: transcript.id }
+  if (part !== undefined) {
+    const revision = createHash('sha256')
+      .update(JSON.stringify([recordingId, transcript.id, part, transcript.full_text, transcript.speakers]))
+      .digest('base64url')
+    const cursor = readCursor(args.cursor, revision)
+    if (part === 'text') {
+      if (cursor.index !== 0 || (cursor.offset !== 0 && cursor.offset >= transcript.full_text.length) ||
+          !isTextBoundary(transcript.full_text, cursor.offset)) {
+        throw new AgentToolError('Invalid transcript cursor. Use nextCursor from the previous page.')
+      }
+      const text = transcriptFragment(transcript.full_text, cursor.offset)
+      const offset = cursor.offset + text.length
+      return {
+        ...identity, part, text, textOffset: cursor.offset,
+        nextCursor: offset < transcript.full_text.length ? cursorToken(revision, { index: 0, offset }) : null,
+      }
+    }
+    return { ...identity, part, ...transcriptSegmentPage(transcriptSegments(transcript.full_text, transcript.speakers), cursor, revision) }
+  }
+
+  const metadata = {
+    ...identity,
     language: transcript.language, provider: transcript.transcription_provider,
-    model: transcript.transcription_model, segments: transcriptSegments(transcript.full_text, transcript.speakers),
+    model: transcript.transcription_model,
+  }
+  if (Buffer.byteLength(transcript.full_text) <= TRANSCRIPT_PAGE_BYTES) {
+    const result = { ...metadata, text: transcript.full_text, segments: transcriptSegments(transcript.full_text, transcript.speakers) }
+    if (jsonBytes(result) <= TRANSCRIPT_PAGE_BYTES) return result
+  }
+  return {
+    ...identity, paged: true,
+    message: 'This transcript is large. Call read_transcript with part text or segments and follow nextCursor until null.',
   }
 }
 

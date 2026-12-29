@@ -14,8 +14,12 @@ const tools = [
   },
   {
     name: 'read_transcript',
-    description: 'Read a saved HiDock transcript with its speaker labels and available timings in seconds.',
-    inputSchema: object({ recordingId }, ['recordingId']),
+    description: 'Read a HiDock transcript with speaker labels and times in seconds. Large results require paging by part (text or segments). Pass the returned nextCursor with the same recordingId and part until it is null.',
+    inputSchema: object({
+      recordingId,
+      part: { type: 'string', enum: ['text', 'segments'] },
+      cursor: { type: 'string', minLength: 1, maxLength: 100 },
+    }, ['recordingId']),
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {

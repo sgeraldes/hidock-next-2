@@ -3,6 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { runAgentMcp } from '../agent-mcp'
 import { createAgentTranscriptionTools } from '../agent-transcription'
 import { privateAgentEngineSteps } from '../agent-transcription-privacy'
 import { getConfig } from '../config'
@@ -64,6 +65,99 @@ describe('HiDock agent transcription tools', () => {
     vi.mocked(getTranscriptByRecordingId).mockClear()
     expect(() => tools.read_transcript({ recordingId: 'existing' })).toThrow('unavailable or ineligible')
     expect(getTranscriptByRecordingId).not.toHaveBeenCalled()
+  })
+
+  it('pages exact long text and a single untimed segment without splitting Unicode', () => {
+    const text = ('Synthetic 🌙 text with \u0001, quotes " and slashes \\\n').repeat(150).trimEnd()
+    vi.mocked(getTranscriptByRecordingId).mockReturnValue({ id: 'long', full_text: text, speakers: null } as never)
+    const tools = createAgentTranscriptionTools(profile)
+    expect(tools.read_transcript({ recordingId: 'existing' })).toEqual({
+      recordingId: 'existing', transcriptId: 'long', paged: true, message: expect.stringContaining('nextCursor'),
+    })
+    for (const part of ['text', 'segments']) {
+      let restored = ''
+      let cursor: string | undefined
+      const seen = new Set<string>()
+      do {
+        const wire = runAgentMcp({
+          jsonrpc: '2.0', id: 1, method: 'tools/call',
+          params: { name: 'read_transcript', arguments: { recordingId: 'existing', part, cursor } },
+        }, tools)
+        expect(Buffer.byteLength(JSON.stringify(wire))).toBeLessThan(4300)
+        const result = wire?.result as { structuredContent: Record<string, unknown> }
+        const page = result.structuredContent
+        if (part === 'text') {
+          expect(page.textOffset).toBe(restored.length)
+          restored += page.text as string
+        } else {
+          for (const entry of page.segments as Array<{ text: string }>) {
+            expect(entry).toMatchObject({ index: 0, start: null, end: null, speaker: null, textOffset: restored.length })
+            restored += entry.text
+          }
+        }
+        cursor = (page.nextCursor as string | null) ?? undefined
+        if (cursor) {
+          expect(seen.has(cursor)).toBe(false)
+          seen.add(cursor)
+        }
+      } while (cursor)
+      expect(seen.size).toBeGreaterThan(1)
+      expect(restored).toBe(text)
+    }
+  })
+
+  it('preserves all speaker labels and times and advances through oversized turns', () => {
+    const turns = [
+      { speaker: 'Alice', start: 1, end: 2.5, text: 'A short turn.' },
+      { speaker: 'Speaker 🧪 '.repeat(180).trimEnd(), start: 2.5, end: 13, text: 'Testing ✨ '.repeat(300).trimEnd() },
+      { speaker: 'Bob', start: 13, end: 14.5, text: 'The last turn.' },
+    ]
+    vi.mocked(getTranscriptByRecordingId).mockReturnValue({
+      id: 'turns', full_text: 'Transcript text', speakers: JSON.stringify(turns),
+    } as never)
+    const tools = createAgentTranscriptionTools(profile)
+    const restored: typeof turns = []
+    let cursor: string | undefined
+    let index = 0
+    do {
+      const page = tools.read_transcript({ recordingId: 'existing', part: 'segments', cursor })
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(1900)
+      const entries = page.segments as Array<typeof turns[number] & {
+        index: number; speakerOffset: number; textOffset: number; segmentComplete: boolean
+      }>
+      expect(entries.length).toBeGreaterThan(0)
+      for (const entry of entries) {
+        expect(entry.index).toBe(index)
+        const current = restored[index] ?? { speaker: '', text: '', start: entry.start, end: entry.end }
+        expect(entry.speakerOffset).toBe(current.speaker.length)
+        expect(entry.textOffset).toBe(current.text.length)
+        expect([entry.start, entry.end]).toEqual([current.start, current.end])
+        current.speaker += entry.speaker
+        current.text += entry.text
+        restored[index] = current
+        if (entry.segmentComplete) index += 1
+      }
+      cursor = (page.nextCursor as string | null) ?? undefined
+    } while (cursor)
+    expect(index).toBe(turns.length)
+    expect(restored).toEqual(turns)
+  })
+
+  it('rejects malformed, stale, wrong-part and out-of-range cursors', () => {
+    const original = { id: 'changing', full_text: '🌟 content '.repeat(300), speakers: null }
+    vi.mocked(getTranscriptByRecordingId).mockReturnValue(original as never)
+    const tools = createAgentTranscriptionTools(profile)
+    const args = { recordingId: 'existing', part: 'text' }
+    const first = tools.read_transcript(args)
+    expect(tools.read_transcript(args)).toEqual(first)
+    const cursor = first.nextCursor as string
+    expect(() => tools.read_transcript({ recordingId: 'existing', cursor })).toThrow('Specify part')
+    expect(() => tools.read_transcript({ ...args, cursor: 'garbage' })).toThrow('Invalid transcript cursor')
+    expect(() => tools.read_transcript({ ...args, part: 'segments', cursor })).toThrow('part changed')
+    expect(() => tools.read_transcript({ ...args, cursor: cursor.replace(/\.\d+$/, '.999999') })).toThrow('Invalid transcript cursor')
+    expect(() => tools.read_transcript({ ...args, cursor: cursor.replace(/\.\d+$/, '.1') })).toThrow('Invalid transcript cursor')
+    vi.mocked(getTranscriptByRecordingId).mockReturnValue({ ...original, full_text: original.full_text + 'changed' } as never)
+    expect(() => tools.read_transcript({ ...args, cursor })).toThrow('Transcript or part changed')
   })
 
   it('admits a staged audio once with a durable ID and delegates to the configured queue', () => {

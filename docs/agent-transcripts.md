@@ -137,11 +137,20 @@ Close the standalone session and remove its dedicated state directory after use 
 | Tool | How to use it |
 | --- | --- |
 | **search_recordings** | Supply a filename search term in **query** and optionally **limit**. The results include **recordingId** and whether a transcript is available. |
-| **read_transcript** | Pass **recordingId** to retrieve the stored transcript. Each segment carries its text, speaker label, start time and end time where known. |
+| **read_transcript** | Pass **recordingId** to retrieve the stored transcript. Each segment carries its text, speaker label, start time and end time where known. Use **part** and **cursor** to page through longer recordings. |
 | **request_transcription** | Pass **recordingId** for a library recording. For a loose audio file, copy it into **agent-audio** inside the HiDock profile and pass its basename as **filename**. Create the folder if needed. Use a regular supported audio file of at most 128 MiB. A unique **requestId** lets you safely retry the same request. |
 | **get_transcription_status** | Pass the returned **recordingId**. After a job completes and **hasTranscript** is true, call **read_transcript**. A completed job without transcript may represent audio with no speech. |
 
 If the bridge reports **Open HiDock Next for the configured profile and retry**, start the app, verify **HIDOCK_AGENT_PROFILE**, and reconnect the MCP server. If the queue is paused, resume it in HiDock. If the app reports that a device recording must be downloaded, download it in HiDock before submitting the request. In each case retry with the original request ID.
+
+### Read a long transcript
+
+For a small transcript, omit **part** to receive the text and segments together. If the response has **paged: true**, select the part you need. You can select a part on the first call if you already know the recording is long.
+
+- With **part: "text"**, concatenate the **text** fragments in page order to recover the exact transcript. **textOffset** reports the zero-based UTF-16 position of each fragment.
+- With **part: "segments"**, each page returns **segments** in recording order. When a turn spans several entries, concatenate its **speaker** and **text** fragments separately using **index**, **speakerOffset**, and **textOffset**. The offsets are zero-based UTF-16 positions within that turn. **start** and **end** stay the same across the turn's fragments, and **segmentComplete** marks its last fragment. Missing speaker labels and times appear as **null**.
+
+Use **nextCursor** as **cursor** in your next call with the same **recordingId** and **part**. Stop when **nextCursor** is **null**. If HiDock reports that the transcript changed, discard the partial result and restart that part without a cursor.
 
 ## Implementation and verification
 
