@@ -35,6 +35,8 @@ files:
   - '!{.eslintignore,.eslintrc.cjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
 extraResources:
+  - from: scripts/hidock-agent-mcp.mjs
+    to: hidock-agent-mcp.mjs
   - from: resources/firmware
     to: firmware
   - from: resources/speaker-linking
