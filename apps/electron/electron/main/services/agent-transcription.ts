@@ -60,7 +60,7 @@ function searchRecordings(args: Record<string, unknown>): Record<string, unknown
   }
 }
 
-function transcriptSegments(text: string, speakers: string | null): Array<Record<string, unknown>> {
+function transcriptSegments(text: string, speakers: string | null | undefined): Array<Record<string, unknown>> {
   let stored: unknown
   try { stored = JSON.parse(speakers ?? 'null') } catch { stored = null }
   const rows: TimingSegment[] = Array.isArray(stored)
@@ -68,13 +68,14 @@ function transcriptSegments(text: string, speakers: string | null): Array<Record
     : []
   // The shared splitter handles legacy inline timing markers. A text-only row
   // starts untimed unless the source text itself contains those markers.
-  const turns = rows.length > 0
+  const textOnly = rows.length === 0
+  const turns: TimingSegment[] = !textOnly
     ? rows.filter(row => !row.timingHidden && !row.sectionReplacedBy).flatMap(splitOnInlineTurns)
-    : splitOnInlineTurns({ text, start: NaN })
+    : splitOnInlineTurns<TimingSegment>({ text, start: NaN })
   return turns.map(turn => ({
     speaker: typeof turn.speaker === 'string' ? turn.speaker : null,
-    start: !turn.timingHidden && Number.isFinite(turn.start) ? turn.start : null,
-    end: !turn.timingHidden && Number.isFinite(turn.end) ? turn.end : null,
+    start: (!textOnly || turn.speaker !== undefined) && Number.isFinite(turn.start) ? turn.start : null,
+    end: !textOnly && Number.isFinite(turn.end) ? turn.end : null,
     text: turn.text?.trim() ?? '',
   }))
 }
@@ -154,10 +155,12 @@ function submit(profile: string, args: Record<string, unknown>): Record<string, 
   if (filename && (recording.source !== 'external' || recording.original_filename !== filename)) {
     throw new AgentToolError('This requestId already identifies a different recording.')
   }
-  if ((!recording.on_local || !recording.file_path) && !getTranscriptByRecordingId(recordingId) && recording.transcription_status !== 'no_speech') {
+  const hasTranscript = Boolean(queryOne('SELECT 1 FROM transcripts WHERE recording_id = ?', [recordingId]))
+  const transcriptionStatus: string = recording.transcription_status
+  if ((!recording.on_local || !recording.file_path) && !hasTranscript && transcriptionStatus !== 'no_speech') {
     throw new AgentToolError('Download this recording to HiDock and retry.')
   }
-  if (!getTranscriptByRecordingId(recordingId) && !['complete', 'no_speech'].includes(recording.transcription_status)) {
+  if (!hasTranscript && !['complete', 'no_speech'].includes(transcriptionStatus)) {
     const refusal = privateAgentTranscriptionRefusal(getConfig().transcription)
     if (refusal) throw new AgentToolError(refusal)
   }

@@ -52,6 +52,14 @@ describe('HiDock agent transcription tools', () => {
     })
     vi.mocked(getTranscriptByRecordingId).mockReturnValue({ ...transcript, speakers: '[]', full_text: '[00:07] Speaker 2: Untimed old reader fixture.' } as never)
     expect(tools.read_transcript({ recordingId: 'existing' }).segments).toEqual([{ speaker: 'Speaker 2', start: 7, end: null, text: 'Untimed old reader fixture.' }])
+    vi.mocked(getTranscriptByRecordingId).mockReturnValue({ ...transcript, speakers: undefined, full_text: 'Introduction\n[00:00] Speaker 1: Opening.\n[00:09] Speaker 2: Closing.' } as never)
+    expect(tools.read_transcript({ recordingId: 'existing' }).segments).toEqual([
+      { speaker: null, start: null, end: null, text: 'Introduction' },
+      { speaker: 'Speaker 1', start: 0, end: null, text: 'Opening.' },
+      { speaker: 'Speaker 2', start: 9, end: null, text: 'Closing.' },
+    ])
+    vi.mocked(getTranscriptByRecordingId).mockReturnValue({ ...transcript, speakers: undefined, full_text: 'Untimed prose.' } as never)
+    expect(tools.read_transcript({ recordingId: 'existing' }).segments).toEqual([{ speaker: null, start: null, end: null, text: 'Untimed prose.' }])
     vi.mocked(isRecordingEligible).mockReturnValue(false)
     vi.mocked(getTranscriptByRecordingId).mockClear()
     expect(() => tools.read_transcript({ recordingId: 'existing' })).toThrow('unavailable or ineligible')
