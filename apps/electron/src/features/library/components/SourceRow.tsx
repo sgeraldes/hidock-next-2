@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Download, Trash2, Wand2, Sparkles, FileText, Clock, AudioLines, MoreHorizontal, EyeOff, Eye, TrendingDown, Ban, RotateCcw, ArchiveRestore } from 'lucide-react'
+import { Download, Trash2, Wand2, Sparkles, FileText, Clock, MoreHorizontal, EyeOff, Eye, TrendingDown, Ban, RotateCcw, ArchiveRestore } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { BusyIcon } from '@/components/ui/working'
 import { TooltipProvider } from '@/components/ui/tooltip'

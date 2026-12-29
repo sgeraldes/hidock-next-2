@@ -36,7 +36,8 @@ export function useOperations() {
     try {
       const result = await window.electronAPI.config.get()
       const config = result?.success ? (result.data as AppConfig) : null
-      const provider = config?.transcription?.provider || 'gemini'
+      const transcription = config?.transcription
+      const provider = transcription?.provider || 'gemini'
       if ((provider === 'muse-voice' && !config?.transcription.museVoiceApiKey?.trim()) ||
           (provider === 'mai-transcribe-2' && (!config?.transcription.maiTranscribeApiKey?.trim() || !config?.transcription.maiTranscribeEndpoint?.trim()))) {
         toast({ title: 'Cloud transcription not configured', description: 'Add the selected provider credentials in Settings → Transcription → Cloud ASR.', variant: 'error' })

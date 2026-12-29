@@ -15,8 +15,7 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Wand2,
-  AudioLines
+  Wand2
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
