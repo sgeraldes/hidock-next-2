@@ -21,6 +21,12 @@ const TRANSCRIPT_FRAGMENT_BYTES = 640
 
 type TranscriptCursor = { index: number; offset: number }
 type TranscriptSegment = { speaker: string | null; start: number | null; end: number | null; text: string }
+type TranscriptSegmentFragment = TranscriptSegment & {
+  index: number
+  speakerOffset: number
+  textOffset: number
+  segmentComplete: boolean
+}
 
 interface RecordingSummary {
   recordingId: string
@@ -80,7 +86,7 @@ function transcriptSegments(text: string, speakers: string | null | undefined): 
   return turns.map(turn => ({
     speaker: typeof turn.speaker === 'string' ? turn.speaker : null,
     start: (!textOnly || turn.speaker !== undefined) && Number.isFinite(turn.start) ? turn.start : null,
-    end: !textOnly && Number.isFinite(turn.end) ? turn.end : null,
+    end: !textOnly && typeof turn.end === 'number' && Number.isFinite(turn.end) ? turn.end : null,
     text: turn.text?.trim() ?? '',
   }))
 }
@@ -142,7 +148,7 @@ function transcriptSegmentPage(
 
   let { index, offset } = cursor
   let bytes = 2 // JSON array delimiters
-  const page = []
+  const page: TranscriptSegmentFragment[] = []
   while (index < segments.length) {
     const segment = segments[index]
     const speaker = segment.speaker ?? ''
