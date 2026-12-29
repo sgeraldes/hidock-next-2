@@ -1,7 +1,7 @@
 /**
  * The engine chain as Settings and the recording panel see it (16-oct-2026).
  * Entries are stored as text in config.transcription.engineChain:
- * 'configured', 'gemini', 'remote:<model>' or 'local:<model>'.
+ * 'configured', 'gemini' or 'remote:<model>'.
  */
 
 import { REMOTE_ASR_LABELS, REMOTE_ASR_MODELS } from './asr-models'
@@ -20,13 +20,16 @@ export const ENGINE_OPTIONS: EngineOption[] = [
   { value: 'gemini', label: 'Gemini · cloud' },
   ...REMOTE_ASR_MODELS.filter((model) => model !== 'CohereLabs/cohere-transcribe-03-2026')
     .map((model) => ({ value: `remote:${model}`, label: `${REMOTE_ASR_LABELS[model]} · Model Host` })),
-  { value: 'local:microsoft/VibeVoice-ASR', label: 'VibeVoice ASR · this computer' },
   { value: 'remote:CohereLabs/cohere-transcribe-03-2026', label: `${REMOTE_ASR_LABELS['CohereLabs/cohere-transcribe-03-2026']} · Model Host` },
-  { value: 'local:CohereLabs/cohere-transcribe-03-2026', label: 'Cohere Transcribe · this computer' },
 ]
 
 export function engineOptionLabel(value: string): string {
-  return ENGINE_OPTIONS.find((option) => option.value === value)?.label ?? value
+  // Preserve human-readable labels on attempts recorded before retirement.
+  const historical = {
+    'local:microsoft/VibeVoice-ASR': 'VibeVoice ASR · this computer',
+    'local:CohereLabs/cohere-transcribe-03-2026': 'Cohere Transcribe · this computer'
+  }
+  return ENGINE_OPTIONS.find((option) => option.value === value)?.label ?? historical[value as keyof typeof historical] ?? value
 }
 
 export interface EngineAvailability {

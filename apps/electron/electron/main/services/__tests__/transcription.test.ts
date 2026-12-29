@@ -23,7 +23,7 @@ const mockHoldQueueItemForEngine = vi.fn()
 const mockGetQueueItems = vi.fn()
 const mockGetRecordingById = vi.fn()
 const mockInsertTranscript = vi.fn()
-const mockExecFile = vi.fn()
+const mockRemoteJob = vi.fn()
 const mockAddToQueue = vi.fn()
 // INC-2 — controllable so a test can make transcribeRecording bail 'cancelled'.
 const mockIsRecordingProcessable = vi.fn((..._args: any[]) => true)
@@ -78,43 +78,13 @@ const mockRemoveRecordingFromGraph = vi.fn((_recordingId?: string) => ({
   dryRun: false
 }))
 
-// spawnStreaming uses `spawn`, not `execFile`. We create a helper that manufactures
-// a fake ChildProcess whose stdout/stderr are minimal EventEmitters so spawnStreaming
-// can wire up its data / close listeners correctly.
-function makeFakeChildProcess(stdout: string, code: number = 0) {
-  const listeners: Record<string, ((...args: any[]) => void)[]> = {}
-
-  function on(event: string, cb: (...args: any[]) => void) {
-    if (!listeners[event]) listeners[event] = []
-    listeners[event].push(cb)
-    return fakeChild
-  }
-
-  function emit(event: string, ...args: any[]) {
-    (listeners[event] || []).forEach(fn => fn(...args))
-  }
-
-  const fakeStdout = {
-    on(event: string, cb: (...args: any[]) => void) {
-      if (event === 'data') {
-        // defer so spawnStreaming can finish wiring listeners
-        Promise.resolve().then(() => cb(Buffer.from(stdout)))
-      }
-      return fakeStdout
-    }
-  }
-
-  const fakeStderr = {
-    setEncoding(_enc: string) { return fakeStderr },
-    on(_event: string, _cb: (...args: any[]) => void) { return fakeStderr }
-  }
-
-  const fakeChild = { stdout: fakeStdout, stderr: fakeStderr, on }
-
-  // Emit close after data has been delivered
-  Promise.resolve().then(() => Promise.resolve()).then(() => emit('close', code))
-
-  return fakeChild
+const workerUrl = 'https://worker.example'
+const cohereModel = 'CohereLabs/cohere-transcribe-03-2026'
+const workerSettings = { modelHostUrl: workerUrl, modelHostToken: 'fixture-token', remoteAsrModel: cohereModel }
+const remoteResult = (value: { [key: string]: unknown; text?: string; segments?: Array<{ speaker?: string; start: number; end: number; text: string }>; language?: string; error?: boolean; message?: string }) => {
+  if (value.error) throw new Error(value.message)
+  const segments = value.segments ?? []
+  return { text: value.text ?? segments.map(segment => segment.text).join(' '), ...value, segments }
 }
 
 let mockConfig = {
@@ -124,10 +94,8 @@ let mockConfig = {
     geminiModel: 'gemini-2.0-flash',
     language: 'es',
     autoTranscribe: false,
-    localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-    localAsrVocabularyFile: 'vocabulary.json',
     localAsrDiarize: true,
-    localAsrNumBeams: 5
+    ...workerSettings,
   }
 }
 
@@ -348,16 +316,25 @@ vi.mock('../embeddings', () => ({
   })
 }))
 
-vi.mock('child_process', () => ({
-  execFile: (...args: any[]) => mockExecFile(...args),
-  // spawnStreaming calls spawn() — delegate to mockExecFile so tests can intercept
-  spawn: (...args: any[]) => mockExecFile(...args)
+vi.mock('../remote-worker-jobs', () => ({
+  runRemoteWorkerJob: async (input: { path: string; model: string }) => ({
+    ...(await mockRemoteJob(input)), model: input.model
+  })
+}))
+vi.mock('../remote-job-checkpoints', () => ({ remoteJobCheckpoints: () => ({}) }))
+vi.mock('../model-host-transport', () => ({
+  modelHostFetch: vi.fn(async () => new Response(JSON.stringify({
+    protocolVersion: 1, stages: ['transcription'],
+    models: ['CohereLabs/cohere-transcribe-03-2026', 'microsoft/VibeVoice-ASR'],
+    defaultAsrModel: 'CohereLabs/cohere-transcribe-03-2026'
+  })))
 }))
 
 describe('Transcription Service', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockInsertTranscript.mockReset()
+    mockRemoteJob.mockReset()
     mockGeminiResult.mockReset().mockReturnValue(null)
     mockSmallerRetry.mockReset()
     mockDiarizationQuality.override = null
@@ -391,10 +368,8 @@ describe('Transcription Service', () => {
         geminiModel: 'gemini-2.0-flash',
         language: 'es',
         autoTranscribe: false,
-        localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-        localAsrVocabularyFile: 'vocabulary.json',
         localAsrDiarize: true,
-        localAsrNumBeams: 5
+        ...workerSettings,
       }
     }
   })
@@ -444,7 +419,7 @@ describe('Transcription Service', () => {
 
       expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
       expect(mockGenerateContent).not.toHaveBeenCalled()
-      expect(mockExecFile).not.toHaveBeenCalled()
+      expect(mockRemoteJob).not.toHaveBeenCalled()
       expect(mockInsertTranscript).not.toHaveBeenCalled()
       expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-no-speech', 'no_speech')
       expect(vi.mocked(database.retireGeneratedContentForNoSpeech)).toHaveBeenCalledWith('rec-no-speech')
@@ -1217,15 +1192,13 @@ describe('Transcription Service', () => {
     function queueLocal(recordingId: string): void {
       mockConfig = {
         transcription: {
-          provider: 'local-asr',
+          provider: 'remote-worker',
           geminiApiKey: 'test-api-key',
           geminiModel: 'gemini-2.0-flash',
           language: 'es',
           autoTranscribe: false,
-          localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-          localAsrVocabularyFile: 'vocabulary.json',
           localAsrDiarize: true,
-          localAsrNumBeams: 5
+          ...workerSettings,
         }
       }
       mockGetQueueItems.mockImplementation((status?: string) =>
@@ -1239,13 +1212,13 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\x.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(JSON.stringify({
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({
           text: 'Speaker 1: Me engañó con mi mejor amiga.',
           language: 'es',
           duration_seconds: 12,
           processing_time_seconds: 1
-        }))
+        })
       )
     }
 
@@ -1337,19 +1310,17 @@ describe('Transcription Service', () => {
     })
   })
 
-  describe('local ASR provider', () => {
-    it('should process local ASR transcripts without requiring a Gemini API key', { timeout: 20000 }, async () => {
+  describe('Model Host provider', () => {
+    it('should process remote ASR transcripts without requiring a Gemini API key', { timeout: 20000 }, async () => {
       mockConfig = {
         transcription: {
-          provider: 'local-asr',
+          provider: 'remote-worker',
           geminiApiKey: '',
           geminiModel: 'gemini-2.0-flash',
           language: 'es',
           autoTranscribe: false,
-          localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-          localAsrVocabularyFile: 'vocabulary.json',
           localAsrDiarize: true,
-          localAsrNumBeams: 5
+          ...workerSettings,
         }
       }
       mockGetQueueItems.mockImplementation((status?: string) => {
@@ -1370,13 +1341,13 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\local.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation((_cmd: string, _args: string[]) => {
-        return makeFakeChildProcess(JSON.stringify({
+      mockRemoteJob.mockImplementation(() => {
+        return remoteResult({
           text: 'Speaker 1: Hola equipo. Revisamos el plan.',
           language: 'es',
           duration_seconds: 12,
           processing_time_seconds: 1
-        }))
+        })
       })
 
       const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
@@ -1386,11 +1357,11 @@ describe('Transcription Service', () => {
         // Bounded wait on the terminal effects — a fixed sleep flakes under
         // full-suite load (see the BUG-TX-001 test above for the mechanism).
         await vi.waitFor(() => {
-          expect(mockExecFile).toHaveBeenCalled()
+          expect(mockRemoteJob).toHaveBeenCalled()
           expect(mockInsertTranscript).toHaveBeenCalledWith(expect.objectContaining({
             recording_id: 'rec-local',
             full_text: 'Speaker 1: Hola equipo. Revisamos el plan.',
-            transcription_provider: 'local-asr',
+            transcription_provider: 'remote-worker',
             transcription_model: 'CohereLabs/cohere-transcribe-03-2026'
           }))
           expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-local', 'complete')
@@ -1401,7 +1372,7 @@ describe('Transcription Service', () => {
     })
 
     it('INC-2 (round-3) — a recording ineligible mid-run is marked cancelled, NOT completed', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       // The recording is trashed/personal by the time the early gate is reached.
       mockIsRecordingProcessable.mockReturnValue(false)
@@ -1416,10 +1387,8 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\c.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(
-          JSON.stringify({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-        )
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
       )
 
       const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
@@ -1442,7 +1411,7 @@ describe('Transcription Service', () => {
     })
 
     it('ADV40-1 (round-42) — the QUEUE path never invokes the provider for an ineligible recording', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       // Eligible for the post-analysis gate, but INELIGIBLE at the up-front
       // provider gate (soft-deleted/personal/value-excluded/hard-purged or a
@@ -1460,10 +1429,8 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\a.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(
-          JSON.stringify({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-        )
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
       )
 
       const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
@@ -1471,9 +1438,9 @@ describe('Transcription Service', () => {
       await new Promise((resolve) => setTimeout(resolve, 500))
       stopTranscriptionProcessor()
 
-      // The transcription provider (local-asr spawn → mockExecFile) was NEVER
+      // The transcription provider (Model Host client) was NEVER
       // invoked — no excluded audio left the app.
-      expect(mockExecFile).not.toHaveBeenCalled()
+      expect(mockRemoteJob).not.toHaveBeenCalled()
       // Nothing persisted, the row never flipped to 'processing', queue cancelled.
       expect(mockInsertTranscript).not.toHaveBeenCalled()
       expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith('rec-adv40', 'processing')
@@ -1483,13 +1450,13 @@ describe('Transcription Service', () => {
     })
 
     it('ADV42-1 (round-44) — a recording excluded DURING audio transcription never reaches the analysis provider', async () => {
-      // local-asr transcription itself runs (up-front gate passes), but the owner
+      // remote-worker transcription itself runs (up-front gate passes), but the owner
       // trashes/marks-personal/value-excludes the recording WHILE it is in flight.
       // isRecordingEligible: TRUE at the up-front gate, FALSE at the 2nd-stage gate
       // (immediately before analyzeTranscriptWithGemini). The shared boundary
       // collapses every exclusion type into this one boolean, so a single flipped
       // value represents soft-delete / personal / value-exclude / hard-purge.
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = 'test-api-key' // so analyze WOULD call the provider absent the gate
       mockIsRecordingProcessable.mockReturnValue(true)
       mockIsRecordingEligible.mockReturnValue(true)
@@ -1504,11 +1471,9 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\a.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation(() => {
+      mockRemoteJob.mockImplementation(() => {
         mockIsRecordingEligible.mockReturnValue(false)
-        return makeFakeChildProcess(
-          JSON.stringify({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-        )
+        return remoteResult({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
       })
 
       const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
@@ -1517,7 +1482,7 @@ describe('Transcription Service', () => {
       stopTranscriptionProcessor()
 
       // Audio transcription DID run (proves this is the 2nd-stage gate, not the up-front one)...
-      expect(mockExecFile).toHaveBeenCalled()
+      expect(mockRemoteJob).toHaveBeenCalled()
       // ...but the Gemini analysis provider was NEVER invoked — no transcript sent for analysis.
       expect(mockGenerateContent).not.toHaveBeenCalled()
       // Nothing persisted; the queue is cancelled, never completed.
@@ -1539,7 +1504,7 @@ describe('Transcription Service', () => {
     }
 
     it('Stop while reading the audio profile preserves the previous complete status', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       await liveRecording({ id: 'stop-profile', filename: 'p.wav', file_path: 'G:\\Recordings\\p.wav', transcription_status: 'complete' }, { saved: true })
       mockGetQueueItems.mockImplementation((status?: string) => status === 'pending'
         ? [{ id: 'stop-profile-q', recording_id: 'stop-profile', filename: 'p.wav', status: 'pending', attempts: 0 }] : [])
@@ -1558,7 +1523,7 @@ describe('Transcription Service', () => {
     })
 
     it('Stop during a corrective no-speech preflight never retires the previous transcript', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       await liveRecording({ id: 'stop-silence', filename: 's.wav', file_path: 'G:\\Recordings\\s.wav', transcription_status: 'complete' }, { saved: true })
       mockGetQueueItems.mockImplementation((status?: string) => status === 'pending'
@@ -1578,15 +1543,15 @@ describe('Transcription Service', () => {
     })
 
     it('Stop before saving a corrective transcript preserves the previous result and complete status', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       await liveRecording({ id: 'corrective-rec', filename: 'c.wav', file_path: 'G:\\Recordings\\c.wav', transcription_status: 'complete' }, { saved: true })
       mockGetQueueItems.mockImplementation((status?: string) => status === 'pending'
         ? [{ id: 'corrective-q', recording_id: 'corrective-rec', filename: 'c.wav', status: 'pending', attempts: 0 }] : [])
       const mod = await import('../transcription')
-      mockExecFile.mockImplementation(() => {
+      mockRemoteJob.mockImplementation(() => {
         mod.cancelTranscription('corrective-rec')
-        return makeFakeChildProcess(JSON.stringify({ text: 'Replacement text', language: 'en', duration_seconds: 5, processing_time_seconds: 1 }))
+        return remoteResult({ text: 'Replacement text', language: 'en', duration_seconds: 5, processing_time_seconds: 1 })
       })
       mod.startTranscriptionProcessor()
       await new Promise((resolve) => setTimeout(resolve, 500))
@@ -1597,7 +1562,7 @@ describe('Transcription Service', () => {
     })
 
     it('keeps a saved transcript complete and reports the saved-result Stop cutoff', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       // Eligible at the early gate, then trashed once the transcript persists:
       // insertTranscript flips eligibility to false, so a LATER post-analysis
@@ -1612,10 +1577,8 @@ describe('Transcription Service', () => {
           ? [{ id: 'queue-late', recording_id: 'rec-late', filename: 'l.wav', status: 'pending', attempts: 0 }]
           : []
       )
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(
-          JSON.stringify({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-        )
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
       )
 
       const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
@@ -1633,13 +1596,13 @@ describe('Transcription Service', () => {
     })
 
     it('a Stop that lands after the pipeline finished leaves the item completed', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       await liveRecording({ id: 'rec-done', filename: 'd.wav', file_path: 'G:\\Recordings\\d.wav', status: 'none' }, { saved: false })
       mockGetQueueItems.mockImplementation((status?: string) => status === 'pending'
         ? [{ id: 'queue-done', recording_id: 'rec-done', filename: 'd.wav', status: 'pending', attempts: 0 }] : [])
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(JSON.stringify({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })))
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 }))
       const mod = await import('../transcription')
       // The owner presses Stop as the last progress event (100%) reaches the window.
       mod.setMainWindowForTranscription({ isDestroyed: () => false, webContents: { send: (channel: string, event: { stage?: string }) => {
@@ -1686,7 +1649,7 @@ describe('Transcription Service', () => {
     })
 
     it('C (round-4) — a recording ineligible AFTER the transcript persists is still marked cancelled, not completed', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       // Eligible at the early gate, then trashed once the transcript persists:
       // insertTranscript flips eligibility to false, so a LATER post-analysis
@@ -1706,10 +1669,8 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\l.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(
-          JSON.stringify({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-        )
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
       )
 
       const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
@@ -1726,7 +1687,7 @@ describe('Transcription Service', () => {
     })
 
     it('RE4-4 (round-4) — transcribeManually does NOT emit transcription:completed for cancelled work', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       mockIsRecordingProcessable.mockReturnValue(false) // trashed before the early gate
       mockGetRecordingById.mockReturnValue({
@@ -1735,10 +1696,8 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\m.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(
-          JSON.stringify({ text: 'hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-        )
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({ text: 'hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
       )
       const sent: string[] = []
       const mod = await import('../transcription')
@@ -1760,7 +1719,7 @@ describe('Transcription Service', () => {
     })
 
     it('INC3/INC4 (round-5) — deletion during the embedding await → cancelled, no false 100% progress', async () => {
-      mockConfig.transcription.provider = 'local-asr'
+      mockConfig.transcription.provider = 'remote-worker'
       mockConfig.transcription.geminiApiKey = ''
       // Eligible through the whole pipeline (no gate trips → processabilitySkip-
       // Logged stays false). Then, as if the recording were deleted DURING
@@ -1783,10 +1742,8 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\e.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation(() =>
-        makeFakeChildProcess(
-          JSON.stringify({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-        )
+      mockRemoteJob.mockImplementation(() =>
+        remoteResult({ text: 'Speaker 1: hola.', language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
       )
 
       const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
@@ -1805,136 +1762,7 @@ describe('Transcription Service', () => {
     })
   })
 
-  describe('vibevoice provider', () => {
-    it('transcribes via the vibevoice backend and stores speaker-labelled segments', { timeout: 20000 }, async () => {
-      mockConfig = {
-        transcription: {
-          provider: 'vibevoice',
-          geminiApiKey: '',
-          geminiModel: 'gemini-2.0-flash',
-          language: 'auto',
-          localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-          localAsrVocabularyFile: 'vocabulary.json',
-          localAsrDiarize: true,
-          localAsrNumBeams: 5
-        }
-      } as typeof mockConfig
-      mockGetQueueItems.mockImplementation((status?: string) => {
-        if (status === 'pending') {
-          return [{
-            id: 'queue-vv',
-            recording_id: 'rec-vv',
-            filename: 'vv.wav',
-            status: 'pending',
-            attempts: 0
-          }]
-        }
-        return []
-      })
-      mockGetRecordingById.mockReturnValue({
-        id: 'rec-vv',
-        filename: 'vv.wav',
-        file_path: 'G:\\Recordings\\vv.wav',
-        status: 'complete'
-      })
-      let capturedArgs: string[] = []
-      mockExecFile.mockImplementation((_cmd: string, args: string[]) => {
-        capturedArgs = args
-        return makeFakeChildProcess(JSON.stringify({
-          segments: [
-            { speaker: 'Speaker 0', start: 0, end: 2.5, text: 'Hola equipo.' },
-            { speaker: 'Speaker 1', start: 2.5, end: 5, text: 'Revisamos el plan.' }
-          ],
-          language: 'es',
-          num_speakers: 2,
-          duration_seconds: 5,
-          processing_time_seconds: 2
-        }))
-      })
 
-      const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
-
-      startTranscriptionProcessor()
-      try {
-        // Bounded wait on the terminal effects — a fixed sleep flakes under
-        // full-suite load (see the BUG-TX-001 test above for the mechanism).
-        await vi.waitFor(() => {
-          expect(mockExecFile).toHaveBeenCalled()
-          expect(capturedArgs).toContain('--backend')
-          expect(capturedArgs).toContain('vibevoice')
-          expect(mockInsertTranscript).toHaveBeenCalledWith(expect.objectContaining({
-            recording_id: 'rec-vv',
-            full_text: 'Speaker 0: Hola equipo.\nSpeaker 1: Revisamos el plan.',
-            transcription_provider: 'vibevoice',
-            transcription_model: 'microsoft/VibeVoice-ASR'
-          }))
-          expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-vv', 'complete')
-        }, { timeout: 15000, interval: 25 })
-      } finally {
-        stopTranscriptionProcessor()
-      }
-    })
-
-    it('honours a per-queue-item provider override over the global default', { timeout: 20000 }, async () => {
-      // Global default is local-asr, but the queue item requests vibevoice.
-      mockConfig = {
-        transcription: {
-          provider: 'local-asr',
-          geminiApiKey: '',
-          geminiModel: 'gemini-2.0-flash',
-          language: 'auto',
-          localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-          localAsrVocabularyFile: 'vocabulary.json',
-          localAsrDiarize: true,
-          localAsrNumBeams: 5
-        }
-      } as typeof mockConfig
-      mockGetQueueItems.mockImplementation((status?: string) => {
-        if (status === 'pending') {
-          return [{
-            id: 'queue-ovr',
-            recording_id: 'rec-ovr',
-            filename: 'ovr.wav',
-            status: 'pending',
-            attempts: 0,
-            provider: 'vibevoice'
-          }]
-        }
-        return []
-      })
-      mockGetRecordingById.mockReturnValue({
-        id: 'rec-ovr',
-        filename: 'ovr.wav',
-        file_path: 'G:\\Recordings\\ovr.wav',
-        status: 'complete'
-      })
-      let capturedArgs: string[] = []
-      mockExecFile.mockImplementation((_cmd: string, args: string[]) => {
-        capturedArgs = args
-        return makeFakeChildProcess(JSON.stringify({
-          segments: [{ speaker: 'Speaker 0', start: 0, end: 1, text: 'Bonjour' }],
-          language: 'fr'
-        }))
-      })
-
-      const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
-      startTranscriptionProcessor()
-      try {
-        // Bounded wait on the terminal effects — a fixed sleep flakes under
-        // full-suite load (see the BUG-TX-001 test above for the mechanism).
-        await vi.waitFor(() => {
-          expect(capturedArgs).toContain('--backend')
-          expect(capturedArgs).toContain('vibevoice')
-          expect(mockInsertTranscript).toHaveBeenCalledWith(expect.objectContaining({
-            recording_id: 'rec-ovr',
-            transcription_provider: 'vibevoice'
-          }))
-        }, { timeout: 15000, interval: 25 })
-      } finally {
-        stopTranscriptionProcessor()
-      }
-    })
-  })
 })
 
 describe('extractAnalysisJson — Gemini JSON repair', () => {

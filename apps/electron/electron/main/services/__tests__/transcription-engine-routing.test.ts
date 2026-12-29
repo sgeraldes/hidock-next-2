@@ -5,7 +5,7 @@
  * and how the chain is read from Settings (16-oct-2026).
  */
 
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect } from 'vitest'
 import { engineRouteInput, engineUnavailableReason, type AvailabilityDeps } from '../transcription-engine-routing'
 import {
   chainForRequest,
@@ -24,8 +24,6 @@ function deps(overrides: Partial<AvailabilityDeps> = {}): AvailabilityDeps {
     hasGeminiKey: () => true,
     modelHost: () => ({ url: 'https://gamestation:8766', token: 't' }),
     checkHost: async () => health('ready'),
-    localAsrPath: () => 'C:/asr',
-    fileExists: () => true,
     ...overrides,
   }
 }
@@ -33,18 +31,12 @@ function deps(overrides: Partial<AvailabilityDeps> = {}): AvailabilityDeps {
 describe('engineRouteInput', () => {
   it('sends a remote step to the paired host with its own model, whatever Settings selected', () => {
     expect(engineRouteInput({ provider: 'remote', model: 'Qwen/Qwen3-ASR-1.7B' }))
-      .toEqual({ provider: 'remote-worker', location: 'remote', remoteAsrModel: 'Qwen/Qwen3-ASR-1.7B' })
-  })
-
-  it('keeps local VibeVoice and local Cohere apart', () => {
-    expect(engineRouteInput({ provider: 'local', model: 'microsoft/VibeVoice-ASR' })?.provider).toBe('vibevoice')
-    expect(engineRouteInput({ provider: 'local', model: 'CohereLabs/cohere-transcribe-03-2026' }))
-      .toEqual({ provider: 'local-asr', location: 'local' })
+      .toEqual({ provider: 'remote-worker', remoteAsrModel: 'Qwen/Qwen3-ASR-1.7B' })
   })
 
   it('leaves a requested provider to the old path', () => {
     expect(engineRouteInput({ provider: 'gemini' })).toEqual({ provider: 'gemini' })
-    expect(engineRouteInput({ provider: 'requested', model: 'local-asr' })).toBeNull()
+    expect(engineRouteInput({ provider: 'requested', model: 'remote-worker' })).toBeNull()
   })
 })
 
@@ -77,14 +69,6 @@ describe('engineUnavailableReason', () => {
     expect(await engineUnavailableReason({ provider: 'remote', model: 'Qwen/Qwen3-ASR-1.7B' }, deps())).toBeNull()
   })
 
-  it('skips local Cohere when the runner is missing, never asks the host for it', async () => {
-    const checkHost = vi.fn()
-    expect(await engineUnavailableReason({ provider: 'local', model: 'CohereLabs/cohere-transcribe-03-2026' },
-      deps({ fileExists: () => false, checkHost }))).toMatch(/Local ASR runner not found: .*mcp_runner\.py/)
-    expect(await engineUnavailableReason({ provider: 'local' }, deps({ localAsrPath: () => undefined })))
-      .toBe('Local ASR path not configured')
-    expect(checkHost).not.toHaveBeenCalled()
-  })
 })
 
 describe('chain settings from config', () => {
@@ -112,7 +96,7 @@ describe('chain settings from config', () => {
       { provider: 'configured', model: 'remote-worker' },
       { provider: 'remote', model: 'Qwen/Qwen3-ASR-1.7B' },
     ])
-    expect(chainSettingsFromConfig({ provider: 'local-asr' }).chain[0]).toEqual({ provider: 'configured', model: 'local-asr' })
+    expect(chainSettingsFromConfig({ provider: 'remote-worker' }).chain[0]).toEqual({ provider: 'configured', model: 'remote-worker' })
   })
 
   it('takes the default when every saved entry is unreadable', () => {
@@ -121,14 +105,14 @@ describe('chain settings from config', () => {
   })
 
   it('round-trips every step form', () => {
-    for (const text of ['gemini', 'configured', 'remote:moondream/parakeet-ultra', 'local:microsoft/VibeVoice-ASR']) {
+    for (const text of ['gemini', 'configured', 'remote:moondream/parakeet-ultra']) {
       expect(formatEngineStep(parseEngineStep(text)!)).toBe(text)
     }
   })
 
   it('a row that named its provider runs only that engine, keeping the retries', () => {
-    const settings = chainForRequest(chainSettingsFromConfig({}), 'local-asr')
-    expect(settings.chain).toEqual([{ provider: 'requested', model: 'local-asr' }])
+    const settings = chainForRequest(chainSettingsFromConfig({}), 'remote-worker')
+    expect(settings.chain).toEqual([{ provider: 'requested', model: 'remote-worker' }])
     expect(settings.fallbackEnabled).toBe(false)
     expect(settings.retryPolicy.retries.transient).toBe(2)
     expect(chainForRequest(chainSettingsFromConfig({}), null).chain.map(formatEngineStep))

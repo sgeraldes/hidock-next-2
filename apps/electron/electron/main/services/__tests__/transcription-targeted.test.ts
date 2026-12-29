@@ -91,9 +91,9 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('submitTargetedTranscriptions', () => {
   it('queues a recording without a transcript with the requested provider and frees the lock after', async () => {
-    const result = submitTargetedTranscriptions(['rec-new'], 'local-asr', 'req-1')
+    const result = submitTargetedTranscriptions(['rec-new'], 'remote-worker', 'req-1')
     expect(result.jobs).toEqual([{ recordingId: 'rec-new', queueItemId: 'q-rec-new', status: 'pending' }])
-    expect(db['addToQueue']).toHaveBeenCalledWith('rec-new', 'local-asr')
+    expect(db['addToQueue']).toHaveBeenCalledWith('rec-new', 'remote-worker')
     await settle()
     expect(db['releaseTranscriptionLock']).toHaveBeenCalledWith(db['acquireTranscriptionLock'].mock.calls[0][0])
   })
@@ -126,11 +126,12 @@ describe('submitTargetedTranscriptions', () => {
 
   it('refuses a recording queued with a different provider', () => {
     db['getQueueItems'].mockReturnValue([{ id: 'q-old', recording_id: 'rec-new', status: 'pending', provider: 'gemini' }])
-    expect(() => submitTargetedTranscriptions(['rec-new'], 'local-asr', 'req-5')).toThrow(/different provider/)
+    expect(() => submitTargetedTranscriptions(['rec-new'], 'remote-worker', 'req-5')).toThrow(/different provider/)
   })
 
   it('answers a repeated request id from its receipt without queueing again', async () => {
     submitTargetedTranscriptions(['rec-new'], undefined, 'req-6')
+    expect(db['addToQueue']).toHaveBeenCalledWith('rec-new', undefined)
     await settle()
     db['getQueueItems'].mockReturnValue([{ id: 'q-rec-new', recording_id: 'rec-new', status: 'failed', provider: null }])
     const again = submitTargetedTranscriptions(['rec-new'], undefined, 'req-6')

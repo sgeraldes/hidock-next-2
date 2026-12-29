@@ -1,3 +1,5 @@
+import { isRetiredTranscriptionProvider, type RetiredTranscriptionProvider, type TranscriptionProvider } from '../../../src/shared/transcription-providers'
+import { REMOTE_ASR_MODELS } from '../../../src/shared/asr-models'
 import { app, safeStorage } from 'electron'
 import { isDeviceValidationLaunch } from '../recovery-mode'
 import { join } from 'path'
@@ -149,7 +151,8 @@ export interface AppConfig {
     lastSyncAt: string | null
   }
   transcription: {
-    provider: 'gemini' | 'local-asr' | 'vibevoice' | 'remote-worker' | 'muse-voice' | 'mai-transcribe-2'
+    provider: TranscriptionProvider
+    retiredAsrNotice?: { provider?: RetiredTranscriptionProvider; removedLocalFallbacks: number; pausedAutomatic: boolean } | null
     museVoiceApiKey?: string
     maiTranscribeApiKey?: string
     maiTranscribeEndpoint?: string
@@ -157,7 +160,7 @@ export interface AppConfig {
     remoteAsrModel?: string
     /**
      * Engines to try in order when a transcription fails (16-oct-2026):
-     * 'gemini', 'remote:<model>' on the Model Host, 'local:<model>' on this computer.
+     * 'gemini' or 'remote:<model>' on the Model Host.
      * Absent means the measured default (transcription-engine-chain.ts).
      */
     engineChain?: string[]
@@ -171,11 +174,8 @@ export interface AppConfig {
     summaryRetry?: Partial<SummaryRetrySettings>
     geminiApiKey: string
     geminiModel: string
-    localAsrPath: string
     localAsrHfToken: string
-    localAsrVocabularyFile: string
     localAsrDiarize: boolean
-    localAsrNumBeams: number
     // Persistent acoustic speaker linking. This is not authentication and does
     // not require a dedicated enrollment recording: validated diarized speech
     // builds an anonymous voice memory opportunistically across recordings.
@@ -272,10 +272,6 @@ export interface AppConfig {
     liveMicChannelMeasured?: 0 | 1 | null
     /** Save the realtime stream as a Library recording (Settings > Recording). Absent = on. */
     liveSaveRecording?: boolean
-    // VibeVoice backend (microsoft/VibeVoice-ASR) — reuses localAsrPath/mcp_runner.py.
-    vibevoiceModelId: string
-    vibevoiceDevice: string
-    vibevoiceAttn: string
     autoTranscribe: boolean
     language: string
     // F16/spec-001 kill-switch: gates the content-based VALUE classification
@@ -426,12 +422,8 @@ const DEFAULT_CONFIG: AppConfig = {
     provider: 'gemini',
     geminiApiKey: '',
     geminiModel: CURRENT_GEMINI_TRANSCRIPTION_MODEL,
-    // Empty until chosen: the old default was one person's machine (settings inventory).
-    localAsrPath: process.env.ASR_MCP_PATH || '',
     localAsrHfToken: process.env.HF_TOKEN || '',
-    localAsrVocabularyFile: 'vocabulary.json',
     localAsrDiarize: true,
-    localAsrNumBeams: 5,
     speakerLinkingEnabled: true,
     speakerLinkingPythonPath: process.env.SPEAKER_LINKING_PYTHON || (process.platform === 'win32' ? 'py' : 'python3'),
     speakerLinkingWorkerPath: process.env.SPEAKER_LINKING_WORKER || '',
@@ -465,9 +457,6 @@ const DEFAULT_CONFIG: AppConfig = {
     speakerSetupFingerprint: '',
     speakerSetupAt: '',
     speakerSetupDismissedFingerprint: '',
-    vibevoiceModelId: process.env.VIBEVOICE_MODEL_ID || 'microsoft/VibeVoice-ASR',
-    vibevoiceDevice: process.env.ASR_DEVICE || 'cuda:0',
-    vibevoiceAttn: process.env.VIBEVOICE_ATTN || 'sdpa', // VibeVoice-ASR supports neither flash_attention_2 (not built on Windows) nor flex_attention (unsupported arch); both silently fall back to sdpa, so use it directly
     autoTranscribe: true,
     language: 'es',
     valueClassificationEnabled: true,
@@ -585,6 +574,54 @@ const LEGACY_GEMINI_TRANSCRIPTION_MODELS = new Set([
   'gemini-3.1-flash-lite',
   'gemini-pro-latest',
 ])
+
+/** Replace saved plugin providers and remove local chain slots. Preserve unrelated settings and secrets. */
+function migrateRetiredAsr(cfg: AppConfig): boolean {
+  const transcription = cfg.transcription
+  const legacy = transcription as unknown as Record<string, unknown>
+  const provider = isRetiredTranscriptionProvider(legacy.provider) ? legacy.provider : undefined
+  const priorChain = Array.isArray(transcription.engineChain) ? transcription.engineChain : []
+  const chain = priorChain.filter(entry => typeof entry !== 'string' || !entry.trim().startsWith('local:'))
+  const removedLocalFallbacks = priorChain.length - chain.length
+  let changed = false
+  let pausedAutomatic = false
+
+  if (provider) {
+    const usedRemote = transcription.transcriptionExecution === 'remote' || transcription.transcriptionExecution === 'auto'
+    // A profile that used only this computer must choose when it starts sending
+    // recordings to another machine. The migrated provider is ready to configure.
+    pausedAutomatic = !usedRemote && transcription.autoTranscribe
+    if (pausedAutomatic) transcription.autoTranscribe = false
+    const priorModel = provider === 'local-asr'
+      ? 'CohereLabs/cohere-transcribe-03-2026'
+      : typeof legacy.vibevoiceModelId === 'string' && legacy.vibevoiceModelId.trim()
+        ? legacy.vibevoiceModelId
+        : 'microsoft/VibeVoice-ASR'
+    if (usedRemote && (REMOTE_ASR_MODELS as readonly string[]).includes(priorModel)) {
+      transcription.remoteAsrModel = priorModel
+    }
+    transcription.provider = 'remote-worker'
+    transcription.transcriptionExecution = 'remote'
+    transcription.modelHostLocalFallback = false
+    changed = true
+  }
+  if (removedLocalFallbacks) {
+    transcription.engineChain = chain.length ? chain : ['configured']
+    changed = true
+  }
+  if (provider || removedLocalFallbacks) {
+    transcription.retiredAsrNotice = { provider, removedLocalFallbacks, pausedAutomatic }
+    console.warn('[Config] Retired ASR settings migrated. Review Settings > Transcription.')
+  }
+  for (const key of ['localAsrPath', 'localAsrVocabularyFile', 'localAsrNumBeams',
+    'vibevoiceModelId', 'vibevoiceDevice', 'vibevoiceAttn']) {
+    if (Object.hasOwn(legacy, key)) {
+      delete legacy[key]
+      changed = true
+    }
+  }
+  return changed
+}
 
 /** Upgrade any retired geminiModel values in-place. Returns true if changed. */
 function migrateRetiredGeminiModels(cfg: AppConfig): boolean {
@@ -734,7 +771,10 @@ export async function initializeConfig(options: { persist?: boolean } = {}): Pro
       applyRagSettings(config)
       applyQualityRules(config)
       applyCalendarWindow(config)
-      if (!persist) return
+      if (!persist) {
+        migrateRetiredAsr(config)
+        return
+      }
       // Auto-upgrade retired Gemini model names in persisted configs so old
       // saved values (e.g. gemini-2.0-flash, now 404) don't break transcription
       // and GraphRAG extraction. Persist if anything changed.
@@ -749,7 +789,8 @@ export async function initializeConfig(options: { persist?: boolean } = {}): Pro
       const modelsChanged = migrateRetiredGeminiModels(config)
       const autoTransChanged = migrateAutoTranscribeRestore(config)
       const keyMigrated = migrateGeminiKeyToCredentialStore(config)
-      if (resourcePolicyChanged || modelsChanged || autoTransChanged || keyMigrated) {
+      const retiredAsrChanged = migrateRetiredAsr(config)
+      if (resourcePolicyChanged || modelsChanged || autoTransChanged || keyMigrated || retiredAsrChanged) {
         await saveConfig(config)
       }
     } else {
@@ -799,6 +840,7 @@ export async function saveConfig(newConfig: Partial<AppConfig>): Promise<void> {
   }
 
   config = deepMerge(config, newConfig)
+  migrateRetiredAsr(config)
   applyRagSettings(config)
   applyQualityRules(config)
   applyCalendarWindow(config)

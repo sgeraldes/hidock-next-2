@@ -23,14 +23,14 @@ import {
 import { DEFAULT_ENGINE_CHAIN_ENTRIES } from '../../../src/shared/transcription-engines'
 
 /**
- * One engine in the chain. `remote` runs on the paired Model Host, `local` on this computer.
- * `configured` is the provider, location and model chosen in Settings, run exactly as
+ * One engine in the chain. `remote` runs on the paired Model Host.
+ * `configured` is the provider and model chosen in Settings, run exactly as
  * before the chain existed. `requested` is a queue row that named its provider; `model`
  * holds that provider id.
  */
 export interface EngineStep {
-  provider: 'gemini' | 'remote' | 'local' | 'configured' | 'requested'
-  /** Model id for remote/local engines, provider id for requested; Gemini uses the configured model. */
+  provider: 'gemini' | 'remote' | 'configured' | 'requested'
+  /** Model id for remote engines, provider id for requested; Gemini uses the configured model. */
   model?: string
 }
 
@@ -170,14 +170,14 @@ export async function runEngineChain<T>(
   throw new EngineChainExhaustedError(attempts, lastError)
 }
 
-/** 'gemini', 'remote:<model>' or 'local:<model>' as stored in config.transcription.engineChain. */
+/** 'gemini', 'remote:<model>' as stored in config.transcription.engineChain. */
 export function parseEngineStep(value: string): EngineStep | null {
   const text = value.trim()
   if (text === 'gemini') return { provider: 'gemini' }
   if (text === 'configured') return { provider: 'configured' }
-  const match = /^(remote|local):(.+)$/.exec(text)
-  if (!match || !match[2].trim()) return null
-  return { provider: match[1] as 'remote' | 'local', model: match[2].trim() }
+  const match = /^remote:(.+)$/.exec(text)
+  if (!match || !match[1].trim()) return null
+  return { provider: 'remote', model: match[1].trim() }
 }
 
 export function formatEngineStep(step: EngineStep): string {

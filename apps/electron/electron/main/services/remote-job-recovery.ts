@@ -245,7 +245,7 @@ export async function importCompletedRemoteJobReceipt(receipt: CompletedRemoteJo
     }
     const transcript = {
       ...remoteTranscriptFields({ text: result.text as string, segments: channelSegments }),
-      provider: (model.startsWith('microsoft/VibeVoice') ? 'vibevoice' : 'local-asr') as 'local-asr' | 'vibevoice',
+      provider: 'remote-worker' as const,
       model,
       language: typeof result.language === 'string' ? result.language : language,
       audioChannels: {
@@ -431,7 +431,7 @@ export async function recoverRemoteJobs(config: { modelHostUrl?: string; modelHo
               saveStageCheckpoint(saved.recordingId, 'transcription', recordedAudioStageFingerprint(request.audioHash,
                 request.channelMode === 'separate', request.channelMap), {
                 fullText: job.result.text, speakers: JSON.stringify(job.result.segments),
-                provider: request.model.startsWith('microsoft/VibeVoice') ? 'vibevoice' : 'local-asr',
+                provider: 'remote-worker' as const,
                 model: request.model, language: language.language,
                 ...(request.channelMode ? { audioChannels: { sourceHash: request.audioHash, channelMode: 'separate',
                   decodedFrames: job.result.decodedFrames, decodedSampleRate: job.result.decodedSampleRate,

@@ -134,3 +134,42 @@ describe('what the window receives', () => {
     expect(withoutSavedSecrets({ geminiApiKey: SAVED_SECRET, provider: 'local-asr' })).toEqual({ provider: 'local-asr' })
   })
 })
+
+describe('retired transcription providers', () => {
+  it.each([
+    ['local-asr', 'CohereLabs/cohere-transcribe-03-2026'],
+    ['vibevoice', 'microsoft/VibeVoice-ASR']
+  ])('migrates %s to the same model on a previously configured remote worker', async (provider, remoteAsrModel) => {
+    onDisk = JSON.stringify({
+      autoTranscribeRestored2026_07: true,
+      transcription: { provider, transcriptionExecution: 'auto', localAsrPath: '/fixture', localAsrHfToken: 'hf_fixture',
+        autoTranscribe: true, localAsrDiarize: false, resourcePolicyVersion: 1,
+        engineChain: ['configured', 'local:microsoft/VibeVoice-ASR', 'remote:moondream/parakeet-ultra'],
+        localAsrVulkan: { model: 'fixture-vulkan-model' } }
+    })
+    await initializeConfig()
+    expect(getConfig().transcription).toMatchObject({
+      provider: 'remote-worker', remoteAsrModel, autoTranscribe: true, localAsrHfToken: 'hf_fixture',
+      localAsrDiarize: false, localAsrVulkan: { model: 'fixture-vulkan-model' },
+      engineChain: ['configured', 'remote:moondream/parakeet-ultra'],
+      retiredAsrNotice: { provider, removedLocalFallbacks: 1, pausedAutomatic: false }
+    })
+    expect(getConfig().transcription).not.toHaveProperty('localAsrPath')
+    onDisk = written.at(-1)!
+    written.length = 0
+    await initializeConfig()
+    expect(written).toHaveLength(0)
+  })
+
+  it('pauses new automatic submissions for a profile that previously chose local execution', async () => {
+    onDisk = JSON.stringify({ transcription: {
+      provider: 'local-asr', transcriptionExecution: 'local', autoTranscribe: true,
+      engineChain: ['local:CohereLabs/cohere-transcribe-03-2026']
+    } })
+    await initializeConfig()
+    expect(getConfig().transcription).toMatchObject({
+      provider: 'remote-worker', autoTranscribe: false, engineChain: ['configured'],
+      retiredAsrNotice: { provider: 'local-asr', removedLocalFallbacks: 1, pausedAutomatic: true }
+    })
+  })
+})

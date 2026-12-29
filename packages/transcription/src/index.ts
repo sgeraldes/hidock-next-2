@@ -10,12 +10,8 @@ export type {
 export { NoSpeechDetectedError, TranscriptionCancelledError } from './engines/engine-interface.js'
 
 // Engines
-export { CohereEngine } from './engines/cohere-engine.js'
-export type { CohereEngineOptions } from './engines/cohere-engine.js'
 export { Chirp3Engine } from './engines/chirp3-engine.js'
 export type { Chirp3Options } from './engines/chirp3-engine.js'
-export { VibeVoiceEngine } from './engines/vibevoice-engine.js'
-export type { VibeVoiceEngineOptions } from './engines/vibevoice-engine.js'
 export { GeminiEngine, stripLyingWavHeader, splitWavIntoChunks, splitMp3IntoChunks, parseTurns } from './engines/gemini-engine.js'
 export { TurnDeduper, dedupeTurns, normalizeTurnText } from './engines/dedupe-turns.js'
 export { isRangeCoverageShort } from './engines/gemini-engine.js'

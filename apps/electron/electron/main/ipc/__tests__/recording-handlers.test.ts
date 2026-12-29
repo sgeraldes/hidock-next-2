@@ -895,6 +895,101 @@ describe('Recording IPC Handlers', () => {
     })
   })
 
+  describe('recordings:reprocessWith', () => {
+    const recordingId = '550e8400-e29b-41d4-a716-446655440000'
+
+    it('rejects an unpaired remote worker before queue or checkpoint mutation', async () => {
+      const { addToQueue, resolveRecordingId } = await import('../../services/database')
+      const { clearProviderCheckpoints } = await import('../../services/provider-checkpoints')
+      const { markUserPriority, processQueueManually } = await import('../../services/transcription')
+      const { getConfig } = await import('../../services/config')
+      vi.mocked(getConfig).mockReturnValueOnce({
+        transcription: {
+          provider: 'remote-worker', geminiApiKey: '', modelHostUrl: ' ', modelHostToken: ''
+        }
+      } as any)
+
+      const result = await handlers['recordings:reprocessWith'](null, { recordingId, provider: 'remote-worker' })
+
+      expect(result).toEqual({ success: false, error: 'Pair a remote worker before using remote transcription.' })
+      expect(resolveRecordingId).not.toHaveBeenCalled()
+      expect(addToQueue).not.toHaveBeenCalled()
+      expect(clearProviderCheckpoints).not.toHaveBeenCalled()
+      expect(markUserPriority).not.toHaveBeenCalled()
+      expect(processQueueManually).not.toHaveBeenCalled()
+    })
+
+    it('queues the paired remote-worker provider without Gemini credentials or a local runner', async () => {
+      const { addToQueue, resolveRecordingId } = await import('../../services/database')
+      const { clearProviderCheckpoints } = await import('../../services/provider-checkpoints')
+      const { markUserPriority, processQueueManually } = await import('../../services/transcription')
+      const { getConfig } = await import('../../services/config')
+      const { existsSync } = await import('fs')
+      vi.mocked(getConfig).mockReturnValueOnce({
+        transcription: {
+          provider: 'remote-worker', transcriptionExecution: 'remote', geminiApiKey: '',
+          modelHostUrl: 'https://worker.example', modelHostToken: 'worker-test-token' // pragma: allowlist secret
+        }
+      } as any)
+      vi.mocked(resolveRecordingId).mockReturnValue({ id: recordingId } as any)
+      vi.mocked(addToQueue).mockReturnValueOnce('remote-queue-item')
+
+      const result = await handlers['recordings:reprocessWith'](null, { recordingId, provider: 'remote-worker' })
+
+      expect(result).toEqual({ success: true, queueItemId: 'remote-queue-item' })
+      expect(addToQueue).toHaveBeenCalledWith(recordingId, 'remote-worker', { ownerRequested: true })
+      expect(existsSync).not.toHaveBeenCalled()
+      expect(clearProviderCheckpoints).toHaveBeenCalledWith(recordingId)
+      expect(markUserPriority).toHaveBeenCalledWith(recordingId)
+      expect(processQueueManually).toHaveBeenCalled()
+    })
+
+    it.each(['local-asr', 'vibevoice'])('rejects requests for the retired %s provider before queuing', async provider => {
+      const { addToQueue } = await import('../../services/database')
+      const result = await handlers['recordings:reprocessWith'](null, { recordingId, provider })
+      expect(result).toEqual({ success: false, error: `Unsupported provider: ${provider}` })
+      expect(addToQueue).not.toHaveBeenCalled()
+    })
+
+    it('keeps the existing active-job and exclusion checks before clearing checkpoints', async () => {
+      const { addToQueue, resolveRecordingId } = await import('../../services/database')
+      const { clearProviderCheckpoints } = await import('../../services/provider-checkpoints')
+      const { getActiveTranscriptions } = await import('../../services/transcription-activity')
+      const { getConfig } = await import('../../services/config')
+      const config = {
+        transcription: { provider: 'remote-worker', modelHostUrl: 'https://worker.example', modelHostToken: 'token' }
+      } as any
+      vi.mocked(getConfig).mockReturnValueOnce(config).mockReturnValueOnce(config)
+      vi.mocked(resolveRecordingId).mockReturnValue({ id: recordingId } as any)
+
+      vi.mocked(getActiveTranscriptions).mockReturnValueOnce([recordingId])
+      const active = await handlers['recordings:reprocessWith'](null, { recordingId, provider: 'remote-worker' })
+      expect(active.success).toBe(false)
+      expect(addToQueue).not.toHaveBeenCalled()
+      expect(clearProviderCheckpoints).not.toHaveBeenCalled()
+
+      vi.mocked(getActiveTranscriptions).mockReturnValueOnce([])
+      vi.mocked(addToQueue).mockReturnValueOnce(null as any)
+      const excluded = await handlers['recordings:reprocessWith'](null, { recordingId, provider: 'remote-worker' })
+      expect(excluded).toEqual({ success: false, error: 'Recording is not eligible for transcription' })
+      expect(clearProviderCheckpoints).not.toHaveBeenCalled()
+    })
+
+    it('keeps ordinary Retry separate from explicit checkpoint clearing', async () => {
+      const { addToQueue, resolveRecordingId } = await import('../../services/database')
+      const { clearProviderCheckpoints } = await import('../../services/provider-checkpoints')
+      const { requestRemoteJobRestart } = await import('../../services/remote-job-checkpoints')
+      vi.mocked(resolveRecordingId).mockReturnValue({ id: recordingId } as any)
+      vi.mocked(addToQueue).mockReturnValueOnce('retry-queue-item')
+
+      const result = await handlers['transcription:retry'](null, recordingId)
+
+      expect(result).toEqual({ success: true, queueItemId: 'retry-queue-item' })
+      expect(clearProviderCheckpoints).not.toHaveBeenCalled()
+      expect(requestRemoteJobRestart).toHaveBeenCalledWith(recordingId)
+    })
+  })
+
   describe('recordings:processQueue', () => {
     it('should start the transcription processor and return true', async () => {
       const { startTranscriptionProcessor } = await import('../../services/transcription')

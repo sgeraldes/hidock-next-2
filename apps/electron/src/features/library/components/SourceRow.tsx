@@ -132,7 +132,6 @@ interface SourceRowProps {
   /** F16/spec-003 — manual per-row value-rating override (overflow menu). */
   onSetValueRating?: (rating: QualityRating) => void
   onTranscribe?: () => void
-  onReprocessVibeVoice?: () => void
   onAskAssistant?: () => void
   onGenerateOutput?: () => void
   // Download state for device-only recordings
@@ -164,7 +163,6 @@ export const SourceRow = memo(function SourceRow({
   onMarkPersonal,
   onSetValueRating,
   onTranscribe,
-  onReprocessVibeVoice,
   onAskAssistant,
   onGenerateOutput,
   isDownloading = false,
@@ -569,15 +567,6 @@ export const SourceRow = memo(function SourceRow({
                       ? <Clock className="h-4 w-4 motion-safe:animate-pulse" aria-hidden="true" />
                       : <Wand2 className="h-4 w-4" aria-hidden="true" />}
                   Transcribe
-                </DropdownMenuItem>
-              )}
-              {hasLocalPath(recording) && onReprocessVibeVoice && (
-                <DropdownMenuItem
-                  onClick={(e) => { e.stopPropagation(); onReprocessVibeVoice(); }}
-                  disabled={recording.transcriptionStatus === 'pending' || recording.transcriptionStatus === 'processing'}
-                >
-                  <AudioLines className="h-4 w-4" aria-hidden="true" />
-                  Re-transcribe (VibeVoice)
                 </DropdownMenuItem>
               )}
               {recording.location === 'device-only' && onDownload && !isDownloading && (

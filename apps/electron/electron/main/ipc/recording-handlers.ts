@@ -1,3 +1,4 @@
+import { isTranscriptionProvider } from '../../../src/shared/transcription-providers'
 import { importExternalRecording } from '../services/external-recording-import'
 import { ipcMain, dialog, BrowserWindow } from 'electron'
 import { RECORDING_AUDIO_EXTENSIONS } from '../../../src/shared/audio-extensions'
@@ -251,12 +252,6 @@ export function registerRecordingHandlers(): void {
       const config = getConfig()
       if ((config.transcription.provider || 'gemini') === 'gemini' && !config.transcription.geminiApiKey) {
         throw new Error('Transcription API key not configured. Please add your API key in Settings.')
-      }
-      if (config.transcription.provider === 'local-asr') {
-        const runnerPath = join(config.transcription.localAsrPath || '', 'mcp_runner.py')
-        if (!config.transcription.localAsrPath || !existsSync(runnerPath)) {
-          throw new Error('Local ASR runner not found. Check the ASR MCP path in Settings.')
-        }
       }
 
       await transcribeManually(result.data.recordingId)
@@ -601,15 +596,6 @@ export function registerRecordingHandlers(): void {
           error: 'Transcription API key not configured. Please add your API key in Settings.'
         }
       }
-      if (config.transcription.provider === 'local-asr') {
-        const runnerPath = join(config.transcription.localAsrPath || '', 'mcp_runner.py')
-        if (!config.transcription.localAsrPath || !existsSync(runnerPath)) {
-          return {
-            success: false,
-            error: `Local ASR runner not found. Check the ASR MCP path in Settings.`
-          }
-        }
-      }
 
       // Resolve renderer-supplied IDs (may be a synced_files id from the
       // unified view) to the real recordings row before queueing.
@@ -633,7 +619,7 @@ export function registerRecordingHandlers(): void {
     }
   })
 
-  // Re-transcribe a recording with a specific provider (e.g. VibeVoice),
+  // Re-transcribe a recording with a specific provider,
   // without changing the global default provider. Used for re-processing.
   ipcMain.handle(
     'recordings:reprocessWith',
@@ -644,8 +630,7 @@ export function registerRecordingHandlers(): void {
         if (!recordingId || typeof recordingId !== 'string') {
           return { success: false, error: 'recordingId is required' }
         }
-        if (provider !== 'gemini' && provider !== 'local-asr' && provider !== 'vibevoice'
-          && provider !== 'muse-voice' && provider !== 'mai-transcribe-2') {
+        if (!isTranscriptionProvider(provider)) {
           return { success: false, error: `Unsupported provider: ${provider}` }
         }
 
@@ -661,14 +646,9 @@ export function registerRecordingHandlers(): void {
             error: 'Gemini API key not configured. Please add your API key in Settings.'
           }
         }
-        if (provider === 'local-asr' || provider === 'vibevoice') {
-          const runnerPath = join(config.transcription.localAsrPath || '', 'mcp_runner.py')
-          if (!config.transcription.localAsrPath || !existsSync(runnerPath)) {
-            return {
-              success: false,
-              error: 'Local ASR runner not found. Check the ASR MCP path in Settings.'
-            }
-          }
+        if (provider === 'remote-worker' &&
+            (!config.transcription.modelHostUrl?.trim() || !config.transcription.modelHostToken?.trim())) {
+          return { success: false, error: 'Pair a remote worker before using remote transcription.' }
         }
 
         const recording = resolveRecordingId(recordingId)

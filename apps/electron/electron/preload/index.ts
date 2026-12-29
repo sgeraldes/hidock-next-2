@@ -1,3 +1,4 @@
+import type { TranscriptionProvider } from '../../src/shared/transcription-providers'
 import type { TimingAssessment, TimingReviewAction, TimingSegment } from '../../src/shared/transcript-timing'
 import type { RetranscribeResult } from '../../src/shared/retranscribe'
 import type { RendererDeletionFeature } from '../../src/shared/deletion-origin'
@@ -679,7 +680,7 @@ export interface ElectronAPI {
     // Transcription
     transcribe: (recordingId: string) => Promise<void>
     addToQueue: (recordingId: string, priority?: boolean) => Promise<string | false | { success: false; error: string }>
-    reprocessWith: (recordingId: string, provider: 'gemini' | 'local-asr' | 'vibevoice' | 'muse-voice' | 'mai-transcribe-2') => Promise<{ success: boolean; queueItemId?: string; error?: string }>
+    reprocessWith: (recordingId: string, provider: TranscriptionProvider) => Promise<{ success: boolean; queueItemId?: string; error?: string }>
     reDiarize: (recordingId: string) => Promise<{ success: boolean; queueItemId?: string; cleared?: { clearedLabelBindings: number; clearedMentions: number; clearedMarkers: number }; error?: string }>
     repairContradictedLinks: (dryRun?: boolean) => Promise<{ success: boolean; cleared?: Array<{ recordingId: string; filename: string; meetingId: string; correlationMethod: string | null; correlationConfidence: number | null }>; error?: string }>
     // Meeting-timeline data (v39): windowed sentiment + action/decision markers.

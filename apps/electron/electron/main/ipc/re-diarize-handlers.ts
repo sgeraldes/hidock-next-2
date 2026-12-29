@@ -10,8 +10,6 @@
  */
 
 import { ipcMain } from 'electron'
-import { existsSync } from 'fs'
-import { join } from 'path'
 import { resolveRecordingId } from '../services/database'
 import { getConfig } from '../services/config'
 import { reDiarizeRecording, ClearedAutoBindings } from '../services/re-diarize'
@@ -52,15 +50,6 @@ export function registerReDiarizeHandlers(): void {
         return {
           success: false,
           error: 'Transcription API key not configured. Please add your API key in Settings.'
-        }
-      }
-      if (provider === 'local-asr' || provider === 'vibevoice') {
-        const runnerPath = join(config.transcription.localAsrPath || '', 'mcp_runner.py')
-        if (!config.transcription.localAsrPath || !existsSync(runnerPath)) {
-          return {
-            success: false,
-            error: 'Local ASR runner not found. Check the ASR MCP path in Settings.'
-          }
         }
       }
 

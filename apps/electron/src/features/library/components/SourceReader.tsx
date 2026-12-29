@@ -316,7 +316,6 @@ interface SourceReaderProps {
   // Action button callbacks
   onDownload?: () => void
   onTranscribe?: () => void
-  onReprocessVibeVoice?: () => void
   onDelete?: () => void
   onDeletePermanent?: () => void
   /** Synced ("both") rows only (spec-005/F17 §D3) — erases the device copy via the
@@ -357,9 +356,6 @@ export function SourceReader({
   findSession,
   onDownload,
   onTranscribe,
-  // onReprocessVibeVoice is intentionally not consumed: the raw "VibeVoice"
-  // button was replaced by the "Transcribe ▾" method picker below. The prop
-  // remains in the interface so existing callers (Library) still type-check.
   onDelete,
   onDeletePermanent,
   onDeleteFromDevice,
@@ -1188,7 +1184,7 @@ export function SourceReader({
   // (on-device) — reusing the existing recordings:reprocessWith IPC. This does
   // NOT touch the transcription service; it mirrors useOperations' toast + the
   // sidebar dock-queue update so the run is observable there too.
-  const transcribeWith = useCallback(async (provider: 'gemini' | 'local-asr', label: string) => {
+  const transcribeWith = useCallback(async (provider: 'gemini' | 'remote-worker', label: string) => {
     if (!recording || !hasLocalPath(recording)) return
     try {
       const res = await window.electronAPI.recordings.reprocessWith(recording.id, provider)
@@ -1524,9 +1520,9 @@ export function SourceReader({
         <Cloud className="h-4 w-4" aria-hidden="true" />
         Gemini (cloud)
       </DropdownMenuItem>
-      <DropdownMenuItem onClick={() => requestTranscribe(() => transcribeWith('local-asr', 'Local'))}>
+      <DropdownMenuItem onClick={() => requestTranscribe(() => transcribeWith('remote-worker', 'Remote worker'))}>
         <Cpu className="h-4 w-4" aria-hidden="true" />
-        Local (on-device)
+        Remote worker
       </DropdownMenuItem>
       {isTranscribed && (
         <>
@@ -2852,6 +2848,8 @@ function processingProviderLabel(run: ReaderProcessingRun): string {
   if (run.stage === 'diarization' && run.tool && run.tool !== run.provider) return run.tool
   if ((run.stage === 'speaker-identity' || run.stage === 'voice-id') && run.tool) return run.tool
   if (run.provider === 'local-asr') return 'Local ASR'
+  if (run.provider === 'vibevoice') return 'VibeVoice'
+  if (run.provider === 'remote-worker') return 'Remote worker'
   if (run.provider === 'hidock-next') return 'HiDock Next'
   return run.provider.charAt(0).toUpperCase() + run.provider.slice(1)
 }

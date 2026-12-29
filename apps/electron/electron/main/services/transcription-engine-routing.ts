@@ -4,16 +4,12 @@
  * a recording, a network or a Model Host.
  */
 
-import { existsSync } from 'fs'
-import { join } from 'path'
 import type { ModelHostHealth } from './model-host-client'
 import type { EngineStep } from './transcription-engine-chain'
 
 /** The resolveAudioRoute inputs one chain step replaces. Null for `configured` and `requested` steps. */
 export interface EngineRouteInput {
   provider: string
-  /** Absent for cloud engines, which ignore it. */
-  location?: 'local' | 'remote'
   remoteAsrModel?: string
 }
 
@@ -22,9 +18,7 @@ export function engineRouteInput(step: EngineStep): EngineRouteInput | null {
     case 'gemini':
       return { provider: 'gemini' }
     case 'remote':
-      return { provider: 'remote-worker', location: 'remote', ...(step.model ? { remoteAsrModel: step.model } : {}) }
-    case 'local':
-      return { provider: step.model?.startsWith('microsoft/VibeVoice') ? 'vibevoice' : 'local-asr', location: 'local' }
+      return { provider: 'remote-worker', ...(step.model ? { remoteAsrModel: step.model } : {}) }
     case 'configured':
     case 'requested':
       return null
@@ -35,8 +29,6 @@ export interface AvailabilityDeps {
   hasGeminiKey(): boolean
   modelHost(): { url?: string; token?: string }
   checkHost(settings: { url: string; token: string }): Promise<ModelHostHealth | null>
-  localAsrPath(): string | undefined
-  fileExists?(path: string): boolean
 }
 
 /**
@@ -45,7 +37,7 @@ export interface AvailabilityDeps {
  * model missing from the host's asrModels is skipped here, before any upload.
  */
 export async function engineUnavailableReason(step: EngineStep, deps: AvailabilityDeps): Promise<string | null> {
-  // The configured engine keeps its own checks (and its own local fallback setting).
+  // The configured engine keeps its own checks.
   if (step.provider === 'requested' || step.provider === 'configured') return null
   if (step.provider === 'gemini') return deps.hasGeminiKey() ? null : 'Gemini API key not configured'
   if (step.provider === 'remote') {
@@ -63,9 +55,5 @@ export async function engineUnavailableReason(step: EngineStep, deps: Availabili
     }
     return null
   }
-  if (step.model?.startsWith('microsoft/VibeVoice')) return null
-  const asrPath = deps.localAsrPath()
-  if (!asrPath) return 'Local ASR path not configured'
-  const runner = join(asrPath, 'mcp_runner.py')
-  return (deps.fileExists ?? existsSync)(runner) ? null : `Local ASR runner not found: ${runner}`
+  return null
 }

@@ -206,7 +206,7 @@ describe('remote startup observation', () => {
     expect(ready).toHaveBeenCalledWith('recording', model, 'transcription')
     expect(mocks.complete).toHaveBeenCalledOnce()
     expect(mocks.checkpoint).toHaveBeenCalledWith('recording', 'transcription', 'audio', expect.objectContaining({
-      fullText: result.text, model, provider: 'vibevoice', remoteQuality: expect.objectContaining({ hostJobId: 'job' })
+      fullText: result.text, model, provider: 'remote-worker', remoteQuality: expect.objectContaining({ hostJobId: 'job' })
     }))
     expect(mocks.remove).toHaveBeenCalledWith('recording')
     expect(recoveredRemoteRecordings()).toEqual([])

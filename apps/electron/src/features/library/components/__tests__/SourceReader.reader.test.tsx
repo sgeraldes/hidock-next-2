@@ -305,11 +305,11 @@ describe('SourceReader — Transcribe split/dropdown', () => {
     await waitFor(() => expect(mockReprocessWith).toHaveBeenCalledWith('rec-1', 'gemini'))
   })
 
-  it('picking "Local" from the menu transcribes via reprocessWith(local-asr)', async () => {
+  it('picking Remote worker from the menu queues it directly', async () => {
     render(<SourceReader recording={makeRecording()} onTranscribe={vi.fn()} />)
     fireEvent.keyDown(screen.getByRole('button', { name: /choose transcription method/i }), { key: 'Enter' })
-    fireEvent.click(await screen.findByRole('menuitem', { name: /local/i }))
-    await waitFor(() => expect(mockReprocessWith).toHaveBeenCalledWith('rec-1', 'local-asr'))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /remote worker/i }))
+    await waitFor(() => expect(mockReprocessWith).toHaveBeenCalledWith('rec-1', 'remote-worker'))
   })
 
   it('a queued or running transcription keeps the Transcribe label, disabled, with the state in the tooltip', () => {

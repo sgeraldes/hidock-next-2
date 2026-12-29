@@ -1,16 +1,18 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
-import { AUDIO_MODELS, resolveAudioRoute } from '../audio-execution-route'
+import { resolveAudioRoute } from '../audio-execution-route'
 
-const input = { provider: 'local-asr', language: 'es', geminiModel: 'cloud-model', base: 'https://worker.example', token: 'test-token' }
+const cohere = 'CohereLabs/cohere-transcribe-03-2026'
+const vibevoice = 'microsoft/VibeVoice-ASR'
+const input = { provider: 'remote-worker', language: 'es', geminiModel: 'cloud-model', base: 'https://worker.example', token: 'test-token' }
 const capabilities = (overrides = {}) => ({ protocolVersion: 1, stages: ['transcription'],
-  models: Object.values(AUDIO_MODELS), defaultAsrModel: AUDIO_MODELS.vibevoice, ...overrides })
+  models: [cohere, vibevoice], defaultAsrModel: vibevoice, ...overrides })
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 
 describe('audio execution routing', () => {
-  it.each(['muse-voice', 'mai-transcribe-2'])('keeps %s in the cloud even when remote/local preferences are set', async provider => {
+  it.each(['muse-voice', 'mai-transcribe-2'])('keeps %s in the cloud', async provider => {
     const request = vi.fn()
-    await expect(resolveAudioRoute({ ...input, provider, location: 'local' }, request))
+    await expect(resolveAudioRoute({ ...input, provider }, request))
       .resolves.toMatchObject({ provider, execution: 'cloud' })
     expect(request).not.toHaveBeenCalled()
   })
@@ -22,40 +24,31 @@ describe('audio execution routing', () => {
     await expect(resolveAudioRoute(configured, vi.fn().mockResolvedValue(response(capabilities()))))
       .rejects.toThrow('not advertised')
   })
-  it.each([undefined, 'auto'])('rejects remote Cohere language %s even with auto fallback enabled', async language => {
+  it.each([undefined, 'auto'])('rejects remote Cohere language %s ', async language => {
     const request = vi.fn().mockResolvedValue(response(capabilities()))
-    await expect(resolveAudioRoute({ ...input, language, location: 'auto', localFallback: true }, request))
+    await expect(resolveAudioRoute({ ...input, language, remoteAsrModel: cohere }, request))
       .rejects.toThrow('explicit language')
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it('rejects a remote default Cohere model with automatic language', async () => {
     await expect(resolveAudioRoute({ ...input, provider: 'remote-worker', language: 'auto' },
-      vi.fn().mockResolvedValue(response(capabilities({ defaultAsrModel: AUDIO_MODELS['local-asr'] })))))
+      vi.fn().mockResolvedValue(response(capabilities({ defaultAsrModel: cohere })))))
       .rejects.toThrow('explicit language')
   })
 
   it('allows explicitly selected language for remote Cohere and auto language for remote VibeVoice', async () => {
     const request = vi.fn().mockImplementation(async () => response(capabilities()))
-    await expect(resolveAudioRoute({ ...input, location: 'remote' }, request))
-      .resolves.toMatchObject({ execution: 'remote', model: AUDIO_MODELS['local-asr'] })
-    await expect(resolveAudioRoute({ ...input, provider: 'vibevoice', location: 'remote', language: 'auto' }, request))
-      .resolves.toMatchObject({ execution: 'remote', model: AUDIO_MODELS.vibevoice, host: 'worker.example' })
-  })
-
-  it('keeps cloud and explicitly local requests independent of the remote host', async () => {
-    const request = vi.fn()
-    await expect(resolveAudioRoute({ ...input, provider: 'gemini', location: 'remote' }, request))
-      .resolves.toEqual({ provider: 'gemini', execution: 'cloud', model: 'cloud-model' })
-    await expect(resolveAudioRoute({ ...input, location: 'local' }, request))
-      .resolves.toEqual({ provider: 'local-asr', execution: 'local', model: AUDIO_MODELS['local-asr'] })
-    expect(request).not.toHaveBeenCalled()
+    await expect(resolveAudioRoute({ ...input, remoteAsrModel: cohere }, request))
+      .resolves.toMatchObject({ execution: 'remote', model: cohere })
+    await expect(resolveAudioRoute({ ...input, remoteAsrModel: vibevoice, language: 'auto' }, request))
+      .resolves.toMatchObject({ execution: 'remote', model: vibevoice, host: 'worker.example' })
   })
 
   it('selects the advertised remote default through an authenticated request without redirects', async () => {
     const request = vi.fn().mockResolvedValue(response(capabilities()))
     await expect(resolveAudioRoute({ ...input, provider: 'remote-worker' }, request))
-      .resolves.toEqual({ provider: 'vibevoice', execution: 'remote', model: AUDIO_MODELS.vibevoice, host: 'worker.example' })
+      .resolves.toEqual({ provider: 'remote-worker', execution: 'remote', model: vibevoice, host: 'worker.example' })
     expect(request).toHaveBeenCalledWith('https://worker.example/v1/capabilities', expect.objectContaining({
       headers: { authorization: 'Bearer test-token' }, redirect: 'error', signal: expect.any(AbortSignal)
     }))
@@ -63,7 +56,7 @@ describe('audio execution routing', () => {
 
   it.each([
     { defaultAsrModel: 'unrecognized-model', models: ['unrecognized-model'] },
-    { models: [AUDIO_MODELS['local-asr']] },
+    { models: [cohere] },
     { stages: ['diarization'] },
     { protocolVersion: 2 }
   ])('rejects unadvertised or unsupported defaults: %j', async (caps) => {
@@ -73,29 +66,23 @@ describe('audio execution routing', () => {
 
   it('does not send credentials over non-loopback HTTP', async () => {
     const request = vi.fn()
-    await expect(resolveAudioRoute({ ...input, location: 'remote', base: 'http://worker.example' }, request))
+    await expect(resolveAudioRoute({ ...input, base: 'http://worker.example' }, request))
       .rejects.toThrow('HTTPS')
     expect(request).not.toHaveBeenCalled()
   })
 
-  it.each([
-    { location: 'auto', localFallback: false },
-    { location: 'auto', localFallback: true, hasRemoteIdentity: true },
-    { location: 'remote', localFallback: true },
-    { provider: 'remote-worker', location: 'auto', localFallback: true }
-  ])('refuses fallback without explicit eligible auto permission: %j', async (options) => {
-    await expect(resolveAudioRoute({ ...input, ...options }, vi.fn().mockRejectedValue(new Error('offline'))))
-      .rejects.toThrow('offline')
+  it.each(['local-asr', 'vibevoice'])('rejects the retired %s provider without making a request', async provider => {
+    const request = vi.fn()
+    await expect(resolveAudioRoute({ ...input, provider }, request)).rejects.toThrow('retired')
+    expect(request).not.toHaveBeenCalled()
   })
 
-  it('allows explicitly opted-in auto fallback before any durable remote identity exists', async () => {
-    await expect(resolveAudioRoute({ ...input, location: 'auto', localFallback: true },
-      vi.fn().mockRejectedValue(new Error('offline'))))
-      .resolves.toEqual({ provider: 'local-asr', execution: 'local', model: AUDIO_MODELS['local-asr'] })
+  it('reports a worker failure without falling back locally', async () => {
+    await expect(resolveAudioRoute(input, vi.fn().mockRejectedValue(new Error('offline')))).rejects.toThrow('offline')
   })
 
   it('rejects an unauthenticated capability response', async () => {
-    await expect(resolveAudioRoute({ ...input, location: 'remote' },
+    await expect(resolveAudioRoute({ ...input },
       vi.fn().mockResolvedValue(response({}, 401)))).rejects.toThrow('HTTP 401')
   })
 })

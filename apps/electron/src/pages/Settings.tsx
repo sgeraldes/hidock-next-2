@@ -18,7 +18,6 @@ import {
   TriangleAlert,
   CalendarDays,
   Workflow,
-  Cpu,
   Radio
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -89,7 +88,7 @@ const RAG_DEFAULTS = {
 } as const
 
 type StorageFolder = 'recordings' | 'transcripts' | 'captures' | 'data'
-type TranscriptionPane = 'pipeline' | 'gemini' | 'local' | 'live' | 'cloud'
+type TranscriptionPane = 'pipeline' | 'gemini' | 'live' | 'cloud'
 
 
 const STORAGE_LABELS: Record<StorageFolder, string> = {
@@ -113,13 +112,6 @@ const TRANSCRIPTION_PROVIDERS = [
   { value: 'muse-voice', label: 'Muse Voice Transcribe (cloud)', detail: 'Meta cloud transcription with turn timestamps and per-clip speakers. Requires a Meta API key.' },
   { value: 'mai-transcribe-2', label: 'MAI Transcribe 2 (cloud preview)', detail: 'Azure Speech transcription with word timestamps. Requires an Azure Speech endpoint and key.' },
   { value: 'remote-worker', label: 'Remote worker default', detail: 'Uses the tested ASR engine advertised by the paired worker.' },
-  { value: 'local-asr', label: 'Local ASR', detail: 'Cohere ASR on this computer or the selected remote worker.' },
-  {
-    value: 'vibevoice',
-    label: 'VibeVoice',
-    detail:
-      'microsoft/VibeVoice-ASR runs on this computer: transcription, speakers and timestamps in one pass, language detected. Needs the optional vibevoice install in the ASR MCP project.'
-  }
 ] as const
 
 export function Settings({
@@ -168,11 +160,7 @@ export function Settings({
   const [transcriptionProvider, setTranscriptionProvider] = useState<AppConfig['transcription']['provider']>('gemini')
   const [geminiApiKey, setGeminiApiKey] = useState('')
   const [geminiModel, setGeminiModel] = useState('gemini-3.5-transcribe')
-  const [localAsrPath, setLocalAsrPath] = useState('')
   const [localAsrHfToken, setLocalAsrHfToken] = useState('')
-  const [localAsrVocabularyFile, setLocalAsrVocabularyFile] = useState('vocabulary.json')
-  const [localAsrDiarize, setLocalAsrDiarize] = useState(true)
-  const [localAsrNumBeams, setLocalAsrNumBeams] = useState(5)
   /** 'auto' | '0' | '1' — kept as a string because the Select is string-valued. */
   const [liveMicChannelSetting, setLiveMicChannelSetting] = useState('auto')
   const [chatProvider, setChatProvider] = useState<'gemini' | 'ollama'>('gemini')
@@ -282,27 +270,6 @@ export function Settings({
   const validateConfig = useCallback((updates: Partial<AppConfig>): string | null => {
     // Transcription settings validation
     if (updates.transcription) {
-      if (
-        (updates.transcription.provider === 'local-asr' || updates.transcription.provider === 'vibevoice') &&
-        (config?.transcription.transcriptionExecution ?? 'local') === 'local' &&
-        !updates.transcription.localAsrPath?.trim()
-      ) {
-        return 'ASR MCP path is required'
-      }
-      if (
-        updates.transcription.provider === 'local-asr' &&
-        (config?.transcription.transcriptionExecution ?? 'local') === 'local' &&
-        updates.transcription.localAsrDiarize !== false &&
-        !updates.transcription.localAsrHfToken?.trim()
-      ) {
-        return 'Hugging Face token is required for Local ASR speaker diarization'
-      }
-      if (
-        updates.transcription.localAsrNumBeams !== undefined &&
-        (updates.transcription.localAsrNumBeams < 1 || updates.transcription.localAsrNumBeams > 10)
-      ) {
-        return 'Local ASR beam search must be between 1 and 10'
-      }
       if (updates.transcription.geminiApiKey !== undefined && !isSavedSecret(updates.transcription.geminiApiKey)) {
         const apiKey = updates.transcription.geminiApiKey.trim()
         if (apiKey && apiKey.length < 10) {
@@ -341,7 +308,7 @@ export function Settings({
     }
 
     return null // Valid
-  }, [config?.transcription.transcriptionExecution])
+  }, [])
 
   // C-SET: Track form dirty state per section
   const isCalendarDirty = useMemo(() => {
@@ -358,14 +325,9 @@ export function Settings({
     return (
       transcriptionProvider !== (config.transcription.provider || 'gemini') ||
       geminiApiKey !== config.transcription.geminiApiKey ||
-      geminiModel !== (config.transcription.geminiModel || 'gemini-3.5-transcribe') ||
-      localAsrPath !== (config.transcription.localAsrPath || '') ||
-      localAsrHfToken !== (config.transcription.localAsrHfToken || '') ||
-      localAsrVocabularyFile !== (config.transcription.localAsrVocabularyFile || 'vocabulary.json') ||
-      localAsrDiarize !== (config.transcription.localAsrDiarize ?? true) ||
-      localAsrNumBeams !== (config.transcription.localAsrNumBeams || 5)
+      geminiModel !== (config.transcription.geminiModel || 'gemini-3.5-transcribe')
     )
-  }, [config, transcriptionProvider, geminiApiKey, geminiModel, localAsrPath, localAsrHfToken, localAsrVocabularyFile, localAsrDiarize, localAsrNumBeams])
+  }, [config, transcriptionProvider, geminiApiKey, geminiModel])
 
   const isSpeakerTokenDirty = useMemo(
     () => !!config && localAsrHfToken !== (config.transcription.localAsrHfToken || ''),
@@ -414,11 +376,7 @@ export function Settings({
     sync('transcriptionProvider', config.transcription.provider || 'gemini', setTranscriptionProvider)
     sync('geminiApiKey', config.transcription.geminiApiKey, setGeminiApiKey)
     sync('geminiModel', config.transcription.geminiModel || 'gemini-3.5-transcribe', setGeminiModel)
-    sync('localAsrPath', config.transcription.localAsrPath || '', setLocalAsrPath)
     sync('localAsrHfToken', config.transcription.localAsrHfToken || '', setLocalAsrHfToken)
-    sync('localAsrVocabularyFile', config.transcription.localAsrVocabularyFile || 'vocabulary.json', setLocalAsrVocabularyFile)
-    sync('localAsrDiarize', config.transcription.localAsrDiarize ?? true, setLocalAsrDiarize)
-    sync('localAsrNumBeams', config.transcription.localAsrNumBeams || 5, setLocalAsrNumBeams)
     // undefined means 'measure it'; 0 and 1 are explicit pins. Saves on change, so it always follows config.
     setLiveMicChannelSetting(
       config.transcription.liveMicChannel === 0 || config.transcription.liveMicChannel === 1
@@ -557,21 +515,11 @@ export function Settings({
     const previousApiKey = config?.transcription.geminiApiKey || ''
     const previousModel = config?.transcription.geminiModel || 'gemini-3.5-transcribe'
     const previousProvider = config?.transcription.provider || 'gemini'
-    const previousLocalAsrPath = config?.transcription.localAsrPath || ''
-    const previousLocalAsrHfToken = config?.transcription.localAsrHfToken || ''
-    const previousLocalAsrVocabularyFile = config?.transcription.localAsrVocabularyFile || 'vocabulary.json'
-    const previousLocalAsrDiarize = config?.transcription.localAsrDiarize ?? true
-    const previousLocalAsrNumBeams = config?.transcription.localAsrNumBeams || 5
 
     const updates = {
       provider: transcriptionProvider,
       geminiApiKey,
-      geminiModel,
-      localAsrPath,
-      localAsrHfToken,
-      localAsrVocabularyFile,
-      localAsrDiarize,
-      localAsrNumBeams
+      geminiModel
     }
 
     // Validate before save
@@ -585,8 +533,7 @@ export function Settings({
     try {
       if (transcriptionProvider === 'muse-voice' && !config?.transcription.museVoiceApiKey) throw new Error('Configure the Meta API key in Cloud ASR first')
       if (transcriptionProvider === 'mai-transcribe-2' && (!config?.transcription.maiTranscribeApiKey || !config?.transcription.maiTranscribeEndpoint)) throw new Error('Configure the Azure Speech key and endpoint in Cloud ASR first')
-      if (transcriptionProvider === 'remote-worker' ||
-          (['local-asr', 'vibevoice'].includes(transcriptionProvider) && ['remote', 'auto'].includes(config?.transcription.transcriptionExecution || ''))) {
+      if (transcriptionProvider === 'remote-worker') {
         const checked = await window.electronAPI.modelHost.testAudio({ provider: transcriptionProvider })
         if (!checked.success) throw new Error(checked.error || 'The selected remote engine is not ready')
       }
@@ -594,20 +541,13 @@ export function Settings({
 
       toast.success(
         'Settings Saved',
-        transcriptionProvider === 'local-asr'
-          ? 'Transcription provider set to Local ASR'
-          : `Transcription provider set to ${transcriptionProvider === 'gemini' ? geminiModel : transcriptionProvider}`
+        `Transcription provider set to ${transcriptionProvider === 'gemini' ? geminiModel : transcriptionProvider}`
       )
     } catch (error) {
       // Rollback on error
       setTranscriptionProvider(previousProvider)
       setGeminiApiKey(previousApiKey)
       setGeminiModel(previousModel)
-      setLocalAsrPath(previousLocalAsrPath)
-      setLocalAsrHfToken(previousLocalAsrHfToken)
-      setLocalAsrVocabularyFile(previousLocalAsrVocabularyFile)
-      setLocalAsrDiarize(previousLocalAsrDiarize)
-      setLocalAsrNumBeams(previousLocalAsrNumBeams)
 
       const message = error instanceof Error ? error.message : 'Failed to save transcription settings'
       toast.error('Save Failed', message)
@@ -1203,6 +1143,22 @@ export function Settings({
                 <CardDescription>What happens to each recording, and the services that transcribe it.</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
+                {config?.transcription.retiredAsrNotice && (
+                  <div role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+                    {config.transcription.retiredAsrNotice.provider && (
+                      <p>
+                        The {config.transcription.retiredAsrNotice.provider === 'local-asr' ? 'Local ASR' : 'VibeVoice'} provider was retired.
+                        Your default was moved to Remote worker. Pair a Model Host or choose another default service here.
+                      </p>
+                    )}
+                    {config.transcription.retiredAsrNotice.removedLocalFallbacks > 0 && <p>Retired local engines were removed from the fallback order.</p>}
+                    {config.transcription.retiredAsrNotice.pausedAutomatic && <p>Automatic transcription was paused. Re-enable it after you choose and verify a service.</p>}
+                    <Button type="button" size="sm" variant="ghost" onClick={() => {
+                      void updateConfig('transcription', { retiredAsrNotice: null })
+                        .catch(() => toast.error('Could not dismiss the transcription notice'))
+                    }}>Dismiss</Button>
+                  </div>
+                )}
                 <ServiceList
                   label="Transcription"
                   selected={transcriptionPane}
@@ -1211,7 +1167,6 @@ export function Settings({
                     { id: 'pipeline', label: 'Pipeline', status: config?.transcription.autoTranscribe === false ? 'Manual' : 'Automatic', tone: 'ok', icon: Workflow },
                     { id: 'gemini', label: 'Gemini', status: transcriptionProvider === 'gemini' ? 'Default' : isSavedSecret(geminiApiKey) || geminiApiKey ? 'Set up' : 'Not set up', tone: transcriptionProvider === 'gemini' ? 'ok' : 'off', icon: Sparkles },
                     { id: 'cloud', label: 'Cloud ASR', status: ['muse-voice', 'mai-transcribe-2'].includes(transcriptionProvider) ? 'Selected' : 'Optional', tone: 'off', icon: Sparkles },
-                    { id: 'local', label: 'Local ASR & VibeVoice', status: transcriptionProvider === 'local-asr' || transcriptionProvider === 'vibevoice' ? 'Default' : localAsrPath ? 'Set up' : 'Not set up', tone: transcriptionProvider === 'local-asr' || transcriptionProvider === 'vibevoice' ? 'ok' : 'off', icon: Cpu },
                     { id: 'live', label: 'Live transcription', status: 'Gemini Live', tone: 'off', icon: Radio }
                   ]}
                 >
@@ -1344,101 +1299,6 @@ export function Settings({
                 </section>
                 )}
 
-                {transcriptionPane === 'local' && (
-                <section aria-labelledby="local-asr-settings-heading" className="space-y-4 rounded-xl border border-border p-4">
-                  <h3 id="local-asr-settings-heading" className="flex items-center gap-2 text-sm font-semibold">
-                    Local ASR and VibeVoice
-                    {(transcriptionProvider === 'local-asr' || transcriptionProvider === 'vibevoice') && (
-                      <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-medium text-primary">In use</span>
-                    )}
-                  </h3>
-                    <div>
-                      <label htmlFor="localAsrPath" className="text-sm font-medium">ASR MCP Path</label>
-                      <div className="mt-1 flex gap-2">
-                        <Input
-                          id="localAsrPath"
-                          value={localAsrPath}
-                          onChange={(e) => setLocalAsrPath(e.target.value)}
-                          onKeyDown={(e) => e.key === 'Enter' && handleSaveTranscription()}
-                          disabled={saving}
-                          placeholder="Choose the folder with mcp_runner.py"
-                          aria-label="ASR MCP project path"
-                          aria-describedby="localAsrPath-description"
-                          className="font-mono text-xs"
-                        />
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={saving}
-                          onClick={async () => {
-                            const picked = await window.electronAPI?.storage?.selectFolder?.(localAsrPath || undefined)
-                            if (picked?.success && picked.data) setLocalAsrPath(picked.data)
-                          }}
-                        >
-                          Browse
-                        </Button>
-                      </div>
-                      <p id="localAsrPath-description" className="text-xs text-muted-foreground mt-1">
-                        Folder containing mcp_runner.py from the ASR MCP project
-                      </p>
-                    </div>
-
-                    <div>
-                      <label htmlFor="localAsrVocabularyFile" className="text-sm font-medium">Vocabulary File</label>
-                      <Input
-                        id="localAsrVocabularyFile"
-                        value={localAsrVocabularyFile}
-                        onChange={(e) => setLocalAsrVocabularyFile(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && handleSaveTranscription()}
-                        disabled={saving}
-                        aria-label="Local ASR vocabulary file"
-                        aria-describedby="localAsrVocabularyFile-description"
-                        className="mt-1 font-mono text-xs"
-                      />
-                      <p id="localAsrVocabularyFile-description" className="text-xs text-muted-foreground mt-1">
-                        Relative or absolute JSON correction file. Leave empty to disable corrections.
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-4">
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          id="localAsrDiarize"
-                          checked={localAsrDiarize}
-                          onChange={(e) => setLocalAsrDiarize(e.target.checked)}
-                          disabled={saving}
-                          aria-label="Enable speaker diarization"
-                          className="rounded"
-                        />
-                        <label htmlFor="localAsrDiarize" className="text-sm">
-                          Speaker diarization
-                        </label>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <label htmlFor="localAsrNumBeams" className="text-sm">Beams</label>
-                        <Input
-                          id="localAsrNumBeams"
-                          type="number"
-                          min={1}
-                          max={10}
-                          value={localAsrNumBeams}
-                          onChange={(e) => {
-                            const val = parseInt(e.target.value, 10)
-                            if (!isNaN(val)) setLocalAsrNumBeams(Math.min(10, Math.max(1, val)))
-                          }}
-                          onKeyDown={(e) => e.key === 'Enter' && handleSaveTranscription()}
-                          disabled={saving}
-                          aria-label="Local ASR beam search width"
-                          className="w-20"
-                        />
-                      </div>
-                    </div>
-                </section>
-                )}
-
                 {transcriptionPane === 'live' && (
                 <>
                 {/*
@@ -1494,7 +1354,15 @@ export function Settings({
                 </>
                 )}
 
-                {transcriptionPane !== 'live' && <><AudioExecutionSettings provider={transcriptionProvider} /><RemoteDiarizationSettings /><DiarizationCpuShare /></>}
+                {transcriptionPane !== 'live' && <><AudioExecutionSettings provider={transcriptionProvider} /><RemoteDiarizationSettings />
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={config?.transcription.localAsrDiarize !== false} onChange={(event) => {
+                      void updateConfig('transcription', { localAsrDiarize: event.target.checked })
+                        .catch(() => toast.error('Could not update Model Host channel diarization'))
+                    }} />
+                    Use Model Host channel diarization
+                  </label>
+                  <DiarizationCpuShare /></>}
                 {transcriptionPane !== 'live' && (
                 <Button
                   onClick={handleSaveTranscription}
