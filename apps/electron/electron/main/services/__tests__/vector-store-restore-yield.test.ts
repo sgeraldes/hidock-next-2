@@ -85,6 +85,7 @@ describe('semantic restore bounded scans', () => {
   it('waits for the in-flight repair before concurrent transcript backfill', async () => {
     seed(257, true)
     db.run('CREATE TABLE transcripts(recording_id TEXT, full_text TEXT)')
+    db.run('CREATE TABLE agent_transcription_privacy (recording_id TEXT PRIMARY KEY)')
     db.run(
       'CREATE TABLE recordings(id TEXT, personal INTEGER, deleted_at TEXT, date_recorded TEXT, filename TEXT)'
     )

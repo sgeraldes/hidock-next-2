@@ -96,6 +96,7 @@ beforeEach(async () => {
   deps.onBatch = undefined
   SQL = await initSqlJs()
   dbInstance = new SQL.Database()
+  dbInstance.run('CREATE TABLE agent_transcription_privacy (recording_id TEXT PRIMARY KEY)')
 })
 
 afterEach(async () => {
@@ -373,13 +374,15 @@ describe('VectorStore provider partitions', () => {
     expect(hits.map((h) => h.document.id)).toEqual(['g1'])
   })
 
-  it('backfillMissingTranscripts targets only the ACTIVE partition', async () => {
+  it('backfillMissingTranscripts targets only the ACTIVE partition and skips protected agent transcripts', async () => {
     dbInstance!.run(`
       CREATE TABLE transcripts (recording_id TEXT, full_text TEXT);
       CREATE TABLE recordings (id TEXT, date_recorded TEXT, filename TEXT, personal INTEGER, deleted_at TEXT);
       INSERT INTO transcripts VALUES ('rec-1', 'full transcript one');
       INSERT INTO transcripts VALUES ('rec-2', 'full transcript two');
-      INSERT INTO recordings (id, personal) VALUES ('rec-1', 0), ('rec-2', 0);
+      INSERT INTO transcripts VALUES ('rec-agent', 'synthetic private transcript');
+      INSERT INTO recordings (id, personal) VALUES ('rec-1', 0), ('rec-2', 0), ('rec-agent', 0);
+      INSERT INTO agent_transcription_privacy VALUES ('rec-agent');
     `)
     const store = await freshStore()
 
@@ -399,6 +402,7 @@ describe('VectorStore provider partitions', () => {
     result = await store.backfillMissingTranscripts()
     expect(result.indexed).toBe(2)
     expect(deps.embedCalls.length).toBe(2)
+    expect(deps.embedCalls.flatMap(call => call.texts)).not.toContain('synthetic private transcript')
 
     // and now nothing is missing in either partition
     deps.embedCalls = []

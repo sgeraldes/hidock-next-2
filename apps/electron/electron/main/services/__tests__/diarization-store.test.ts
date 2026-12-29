@@ -44,6 +44,16 @@ it('migrates a v74 database through the restore-point boundary without losing au
   expect(getDiarizedSegments('rec')).toEqual([])
   expect(queryOne<{ full_text: string }>('SELECT full_text FROM transcripts WHERE recording_id = ?', ['rec'])?.full_text).toBe('preserved')
   expect(readdirSync(dir).some(file => file.includes('pre-v76'))).toBe(true)
+})
+
+it('migrates the v75 public schema, preserves existing transcripts, and applies durable agent privacy', async () => {
+  run('DROP TABLE agent_transcription_privacy')
+  run('DELETE FROM schema_version')
+  run('INSERT INTO schema_version (version) VALUES (75)')
+  closeDatabase()
+  await initializeDatabase()
+  expect(queryOne<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')?.version).toBeGreaterThanOrEqual(76)
+  expect(isPrivateAgentRecording('rec')).toBe(false)
   expect((await getFailedTranscriptsForReanalysis(10)).map(row => row.recording_id)).toContain('rec')
   markAgentRecordingPrivate('rec')
   closeDatabase()
