@@ -374,6 +374,7 @@ let engineWait: { until: number; reason: string; settings: string } | null = nul
 function engineWaitSettings(): string {
   const t = getConfig().transcription
   return JSON.stringify([t.provider, t.remoteAsrModel, t.engineChain, t.engineFallbackEnabled, t.modelHostUrl,
+    t.retiredAsrNotice?.vulkan?.replacementApproved,
     credentialFingerprint(t.modelHostToken), geminiKeyFingerprint()])
 }
 
@@ -2672,6 +2673,10 @@ async function transcribeThroughEngineChain(
           ? transcribeRecording(recordingId, progressCallback, undefined, ownerRequested)
           : transcribeRecording(recordingId, progressCallback, undefined, ownerRequested, step),
       unavailableReason: async (step) => {
+        const vulkan = config.retiredAsrNotice?.vulkan
+        if (!explicitProvider && vulkan && !vulkan.replacementApproved) {
+          return 'The saved Vulkan engine is unavailable in this build. Approve a replacement in Settings > Transcription to resume.'
+        }
         const label = engineLabel(step)
         return (runsOnGeminiKey(label) ? credentialRefusals.reason(label, geminiKeyFingerprint()) : null) ??
           engineUnavailableReason(step, engineAvailabilityDeps)

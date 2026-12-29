@@ -1,4 +1,4 @@
-import { isRetiredTranscriptionProvider, type RetiredTranscriptionProvider, type TranscriptionProvider } from '../../../src/shared/transcription-providers'
+import { isRetiredTranscriptionProvider, type RetiredAsrNotice, type TranscriptionProvider } from '../../../src/shared/transcription-providers'
 import { REMOTE_ASR_MODELS } from '../../../src/shared/asr-models'
 import { app, safeStorage } from 'electron'
 import { isDeviceValidationLaunch } from '../recovery-mode'
@@ -152,7 +152,7 @@ export interface AppConfig {
   }
   transcription: {
     provider: TranscriptionProvider
-    retiredAsrNotice?: { provider?: RetiredTranscriptionProvider; removedLocalFallbacks: number; pausedAutomatic: boolean } | null
+    retiredAsrNotice?: RetiredAsrNotice | null
     museVoiceApiKey?: string
     maiTranscribeApiKey?: string
     maiTranscribeEndpoint?: string
@@ -581,7 +581,15 @@ function migrateRetiredAsr(cfg: AppConfig): boolean {
   const legacy = transcription as unknown as Record<string, unknown>
   const provider = isRetiredTranscriptionProvider(legacy.provider) ? legacy.provider : undefined
   const priorChain = Array.isArray(transcription.engineChain) ? transcription.engineChain : []
-  const chain = priorChain.filter(entry => typeof entry !== 'string' || !entry.trim().startsWith('local:'))
+  const retiredEntries = new Set(['local:CohereLabs/cohere-transcribe-03-2026', 'local:microsoft/VibeVoice-ASR'])
+  const chain = priorChain.filter(entry => typeof entry !== 'string' || !retiredEntries.has(entry.trim()))
+  const vulkanSettings = legacy.localAsrVulkan as { executable?: unknown; modelPath?: unknown; model?: unknown } | undefined
+  const retainedVulkan = provider === 'local-asr' && typeof vulkanSettings?.executable === 'string' &&
+    vulkanSettings.executable.trim() && typeof vulkanSettings.modelPath === 'string' && vulkanSettings.modelPath.trim()
+    ? {
+        model: vulkanSettings.model === 'nvidia/parakeet-tdt-0.6b-v3' ? vulkanSettings.model : 'openai/whisper-large-v3',
+        previousExecution: transcription.transcriptionExecution
+      } : undefined
   const removedLocalFallbacks = priorChain.length - chain.length
   let changed = false
   let pausedAutomatic = false
@@ -590,14 +598,14 @@ function migrateRetiredAsr(cfg: AppConfig): boolean {
     const usedRemote = transcription.transcriptionExecution === 'remote' || transcription.transcriptionExecution === 'auto'
     // A profile that used only this computer must choose when it starts sending
     // recordings to another machine. The migrated provider is ready to configure.
-    pausedAutomatic = !usedRemote && transcription.autoTranscribe
+    pausedAutomatic = Boolean((retainedVulkan || !usedRemote) && transcription.autoTranscribe)
     if (pausedAutomatic) transcription.autoTranscribe = false
     const priorModel = provider === 'local-asr'
       ? 'CohereLabs/cohere-transcribe-03-2026'
       : typeof legacy.vibevoiceModelId === 'string' && legacy.vibevoiceModelId.trim()
         ? legacy.vibevoiceModelId
         : 'microsoft/VibeVoice-ASR'
-    if (usedRemote && (REMOTE_ASR_MODELS as readonly string[]).includes(priorModel)) {
+    if (!retainedVulkan && usedRemote && (REMOTE_ASR_MODELS as readonly string[]).includes(priorModel)) {
       transcription.remoteAsrModel = priorModel
     }
     transcription.provider = 'remote-worker'
@@ -610,7 +618,7 @@ function migrateRetiredAsr(cfg: AppConfig): boolean {
     changed = true
   }
   if (provider || removedLocalFallbacks) {
-    transcription.retiredAsrNotice = { provider, removedLocalFallbacks, pausedAutomatic }
+    transcription.retiredAsrNotice = { provider, removedLocalFallbacks, pausedAutomatic, ...(retainedVulkan ? { vulkan: retainedVulkan } : {}) }
     console.warn('[Config] Retired ASR settings migrated. Review Settings > Transcription.')
   }
   for (const key of ['localAsrPath', 'localAsrVocabularyFile', 'localAsrNumBeams',

@@ -1,4 +1,4 @@
-import type { RetiredTranscriptionProvider, TranscriptionProvider } from '../shared/transcription-providers'
+import type { RetiredAsrNotice, TranscriptionProvider } from '../shared/transcription-providers'
 /**
  * Database types matching SQLite schema
  *
@@ -259,7 +259,7 @@ export interface AppConfig {
   }
   transcription: {
     provider: TranscriptionProvider
-    retiredAsrNotice?: { provider?: RetiredTranscriptionProvider; removedLocalFallbacks: number; pausedAutomatic: boolean } | null
+    retiredAsrNotice?: RetiredAsrNotice | null
     museVoiceApiKey?: string
     maiTranscribeApiKey?: string
     maiTranscribeEndpoint?: string

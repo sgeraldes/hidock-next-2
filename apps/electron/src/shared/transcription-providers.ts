@@ -10,3 +10,15 @@ export function isTranscriptionProvider(value: unknown): value is TranscriptionP
 export function isRetiredTranscriptionProvider(value: unknown): value is RetiredTranscriptionProvider {
   return value === 'local-asr' || value === 'vibevoice'
 }
+
+export interface RetiredAsrNotice {
+  provider?: RetiredTranscriptionProvider
+  removedLocalFallbacks: number
+  pausedAutomatic: boolean
+  dismissed?: boolean
+  vulkan?: {
+    model: string
+    previousExecution?: 'local' | 'remote' | 'auto'
+    replacementApproved?: boolean
+  }
+}

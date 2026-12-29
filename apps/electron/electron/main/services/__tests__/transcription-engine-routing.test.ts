@@ -119,3 +119,13 @@ describe('chain settings from config', () => {
       .toEqual(['configured', ...DEFAULT_FALLBACK_ENGINES.map(formatEngineStep)])
   })
 })
+
+it.each(['cpu', 'nvidia/parakeet-tdt-0.6b-v3', 'openai/whisper-large-v3'])(
+  'retains the independent local slot %s without routing it in this build', async model => {
+    const value = `local:${model}`
+    const step = parseEngineStep(value)!
+    expect(formatEngineStep(step)).toBe(value)
+    expect(engineRouteInput(step)).toBeNull()
+    expect(await engineUnavailableReason(step, deps())).toContain('independent HiDock runtime')
+  }
+)

@@ -29,8 +29,8 @@ import { DEFAULT_ENGINE_CHAIN_ENTRIES } from '../../../src/shared/transcription-
  * holds that provider id.
  */
 export interface EngineStep {
-  provider: 'gemini' | 'remote' | 'configured' | 'requested'
-  /** Model id for remote engines, provider id for requested; Gemini uses the configured model. */
+  provider: 'gemini' | 'remote' | 'local' | 'configured' | 'requested'
+  /** Model id for remote engines and retained local entries, provider id for requested; Gemini uses the configured model. */
   model?: string
 }
 
@@ -175,9 +175,9 @@ export function parseEngineStep(value: string): EngineStep | null {
   const text = value.trim()
   if (text === 'gemini') return { provider: 'gemini' }
   if (text === 'configured') return { provider: 'configured' }
-  const match = /^remote:(.+)$/.exec(text)
-  if (!match || !match[1].trim()) return null
-  return { provider: 'remote', model: match[1].trim() }
+  const match = /^(remote|local):(.+)$/.exec(text)
+  if (!match || !match[2].trim()) return null
+  return { provider: match[1] === 'remote' ? 'remote' : 'local', model: match[2].trim() }
 }
 
 export function formatEngineStep(step: EngineStep): string {

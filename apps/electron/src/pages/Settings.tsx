@@ -320,6 +320,9 @@ export function Settings({
     )
   }, [config, icsUrl, syncEnabled, syncInterval])
 
+  const retirementNotice = config?.transcription.retiredAsrNotice
+  const needsVulkanReplacement = !!retirementNotice?.vulkan && !retirementNotice.vulkan.replacementApproved
+
   const isTranscriptionDirty = useMemo(() => {
     if (!config) return false
     return (
@@ -537,7 +540,12 @@ export function Settings({
         const checked = await window.electronAPI.modelHost.testAudio({ provider: transcriptionProvider })
         if (!checked.success) throw new Error(checked.error || 'The selected remote engine is not ready')
       }
-      await updateConfig('transcription', updates)
+      await updateConfig('transcription', {
+        ...updates,
+        ...(retirementNotice?.vulkan && needsVulkanReplacement
+          ? { retiredAsrNotice: { ...retirementNotice, vulkan: { ...retirementNotice.vulkan, replacementApproved: true } } }
+          : {})
+      })
 
       toast.success(
         'Settings Saved',
@@ -1143,18 +1151,21 @@ export function Settings({
                 <CardDescription>What happens to each recording, and the services that transcribe it.</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                {config?.transcription.retiredAsrNotice && (
+                {retirementNotice && !retirementNotice.dismissed && (
                   <div role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
-                    {config.transcription.retiredAsrNotice.provider && (
+                    {retirementNotice.vulkan && (
+                      <p>Your saved Vulkan engine ({retirementNotice.vulkan.model}) needs a build that supports its independent runtime. Its setup was preserved. {needsVulkanReplacement && 'Save a replacement service here to resume queued transcription.'}</p>
+                    )}
+                    {retirementNotice.provider && (
                       <p>
-                        The {config.transcription.retiredAsrNotice.provider === 'local-asr' ? 'Local ASR' : 'VibeVoice'} provider was retired.
+                        The {retirementNotice.provider === 'local-asr' ? 'Local ASR' : 'VibeVoice'} provider was retired.
                         Your default was moved to Remote worker. Pair a Model Host or choose another default service here.
                       </p>
                     )}
-                    {config.transcription.retiredAsrNotice.removedLocalFallbacks > 0 && <p>Retired local engines were removed from the fallback order.</p>}
-                    {config.transcription.retiredAsrNotice.pausedAutomatic && <p>Automatic transcription was paused. Re-enable it after you choose and verify a service.</p>}
+                    {retirementNotice.removedLocalFallbacks > 0 && <p>Retired local engines were removed from the fallback order.</p>}
+                    {retirementNotice.pausedAutomatic && <p>Automatic transcription was paused. Re-enable it after you choose and verify a service.</p>}
                     <Button type="button" size="sm" variant="ghost" onClick={() => {
-                      void updateConfig('transcription', { retiredAsrNotice: null })
+                      void updateConfig('transcription', { retiredAsrNotice: { ...retirementNotice, dismissed: true } })
                         .catch(() => toast.error('Could not dismiss the transcription notice'))
                     }}>Dismiss</Button>
                   </div>
@@ -1366,11 +1377,11 @@ export function Settings({
                 {transcriptionPane !== 'live' && (
                 <Button
                   onClick={handleSaveTranscription}
-                  disabled={saving || !isTranscriptionDirty}
-                  aria-label="Save transcription settings"
+                  disabled={saving || (!isTranscriptionDirty && !needsVulkanReplacement)}
+                  aria-label={needsVulkanReplacement ? 'Save replacement transcription service' : 'Save transcription settings'}
                 >
                   <Save className="h-4 w-4 mr-2" aria-hidden="true" />
-                  {isTranscriptionDirty ? 'Save' : 'Saved'}
+                  {needsVulkanReplacement ? 'Save replacement service' : isTranscriptionDirty ? 'Save' : 'Saved'}
                 </Button>
                 )}
                 </div>

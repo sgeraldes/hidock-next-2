@@ -19,6 +19,7 @@ export function engineRouteInput(step: EngineStep): EngineRouteInput | null {
       return { provider: 'gemini' }
     case 'remote':
       return { provider: 'remote-worker', ...(step.model ? { remoteAsrModel: step.model } : {}) }
+    case 'local':
     case 'configured':
     case 'requested':
       return null
@@ -39,6 +40,7 @@ export interface AvailabilityDeps {
 export async function engineUnavailableReason(step: EngineStep, deps: AvailabilityDeps): Promise<string | null> {
   // The configured engine keeps its own checks.
   if (step.provider === 'requested' || step.provider === 'configured') return null
+  if (step.provider === 'local') return 'This local engine requires its independent HiDock runtime'
   if (step.provider === 'gemini') return deps.hasGeminiKey() ? null : 'Gemini API key not configured'
   if (step.provider === 'remote') {
     const { url, token } = deps.modelHost()
