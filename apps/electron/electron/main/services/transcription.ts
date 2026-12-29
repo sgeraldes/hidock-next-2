@@ -4233,7 +4233,8 @@ async function transcribeWithRemoteWorker(recordingId: string, path: string,
   provider: RawTranscriptionResult['provider'], model: string, shouldContinue: () => boolean,
   channelMap?: RemoteAudioChannelMap, activeChannels?: Array<0 | 1>): Promise<RawTranscriptionResult> {
   const config = getConfig().transcription
-  if (isPrivateAgentRecording(recordingId)) {
+  const privateAgent = isPrivateAgentRecording(recordingId)
+  if (privateAgent) {
     const refusal = privateAgentTranscriptionRefusal(config)
     if (refusal) throw new Error(refusal)
   }
@@ -4241,6 +4242,7 @@ async function transcribeWithRemoteWorker(recordingId: string, path: string,
   const result = await runRemoteWorkerJob({ recordingId, path, base: config.modelHostUrl || '', token: config.modelHostToken || '',
     model, stage: 'transcription', language: requestedLanguage,
     timeoutMs: 3600000, shouldContinue, store: remoteJobCheckpoints(recordingId),
+    ...(privateAgent ? { redactWorkerErrors: true } : {}),
     ...(channelMap ? { channelMode: 'separate', channelMap, activeChannels } : {})
   }) as { text: string; segments: RemoteAsrSegment[]; language?: string; [key: string]: unknown }
   const language = resolveRemoteWorkerLanguage(result.language, requestedLanguage)

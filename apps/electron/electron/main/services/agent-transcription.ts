@@ -97,7 +97,8 @@ function readTranscript(args: Record<string, unknown>): Record<string, unknown> 
 
 function audioFilename(value: unknown): string {
   if (typeof value !== 'string' || value.length > 200 || !value || value.trim() !== value ||
-    /[<>:"/\\|?*\u0000-\u001f]/u.test(value) || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])\s*\./iu.test(value) ||
+    /[<>:"/\\|?*]/u.test(value) || [...value].some(char => char.charCodeAt(0) < 32) ||
+    /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])\s*\./iu.test(value) ||
     !(RECORDING_AUDIO_EXTENSIONS as readonly string[]).includes(extname(value).toLowerCase())) {
     throw new AgentToolError(`Supply a supported audio basename in ${STAGING_DIRECTORY}. Supported extensions: ${RECORDING_AUDIO_EXTENSIONS.join(', ')}.`)
   }
