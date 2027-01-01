@@ -31,6 +31,9 @@ import { CUSTOM_RECORDING_FORMAT_GET, CUSTOM_RECORDING_FORMAT_SET, encodeCustomR
 import type { CustomRecordingFormat, CustomRecordingFormatResponse } from './custom-recording-format.js'
 import { CUSTOM_MARKER_RULES_GET, CUSTOM_MARKER_RULES_SET, encodeCustomMarkerRules, parseCustomMarkerRulesResponse } from './custom-marker-rules.js'
 import type { CustomMarkerRules, CustomMarkerRulesResponse } from './custom-marker-rules.js'
+import { NATIVE_MIC_PCM_VAD_OBSERVATION_COMMAND, NATIVE_MIC_PCM_VAD_OBSERVATION_REQUEST_SELECTOR, encodeNativeMicPcmVadObservationRequest,
+  parseNativeMicPcmVadObservationReply } from './native-mic-pcm-vad-observation.js'
+import type { NativeMicPcmVadObservation } from './native-mic-pcm-vad-observation.js'
 import { FIRMWARE_CONSOLE_STATUS, encodeFirmwareConsoleRequest, isFirmwareConsoleRequest, parseFirmwareConsoleStatus } from './firmware-console.js'
 import type { FirmwareConsoleFirmware, FirmwareConsoleRequest, FirmwareConsoleStatus } from './firmware-console.js'
 import { OWNED_SCRATCH_UPLOAD_COMMAND, isOwnedScratchUploadDescriptor, encodeOwnedScratchUpload, isOwnedScratchStatusBody, parseOwnedScratchUploadReply } from './owned-scratch-upload.js'
@@ -1697,6 +1700,9 @@ export class JensenDevice {
    * Matches jensen.js send(): assign seq, push to queue, call sendNext, return promise.
    */
   private isValidationRead(message: JensenMessage): boolean {
+    if (message.command === NATIVE_MIC_PCM_VAD_OBSERVATION_COMMAND) {
+      return message.msgBody.length === 1 && message.msgBody[0] === NATIVE_MIC_PCM_VAD_OBSERVATION_REQUEST_SELECTOR
+    }
     if (message.command === RECORDING_RESTORE_COMMAND) return isRecordingRestoreReadOnlyBody(message.msgBody)
     if (message.command === OWNED_SCRATCH_UPLOAD_COMMAND) return isOwnedScratchStatusBody(message.msgBody)
     return [1, 2, 4, 5, 6, 11, 13, 16, 18, 21, 26, 29, 32, 34, 0xf001, 0xf006, 0xf00e, 0xf011,
@@ -2829,6 +2835,33 @@ export class JensenDevice {
       message.onstart = () => !signal?.aborted && sameSession()
       const reply = await this.dispatchFirmwareReply(message, remaining(), 'getFirmwareConsoleStatus')
       return !reply || reply instanceof Error || !sameSession() || signal?.aborted ? null : parseFirmwareConsoleStatus(request, reply.body, code)
+    }).catch(() => null)
+  }
+
+  /** Read the callback observer on the existing H1E connection. A snapshot can outlive its PCM stream. */
+  async getNativeMicPcmVadObservation(timeout = 5, signal?: AbortSignal): Promise<NativeMicPcmVadObservation | null> {
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 10 || signal?.aborted) return null
+    return this.runExclusive(async () => {
+      const version = this.versionNumber
+      const code = this.versionCode
+      const supported = (version === 394008 && code === '6.3.24') || (version === 394024 && code === '6.3.40')
+      const qualified = () => this.model === 'hidock-h1e' && supported && this.versionNumber === version && this.versionCode === code &&
+        !!this.serialNumber?.trim() && this.isConnected() && !this.poisoned && !this.isTearingDown()
+      if (!qualified() || signal?.aborted) return null
+      const identity = this.serialNumber, handle = this.device, epoch = this.getConnectionSessionId(), deadline = Date.now() + timeout * 1000
+      const sameSession = () => qualified() && this.device === handle && this.serialNumber === identity && this.getConnectionSessionId() === epoch
+      const remaining = () => Math.max(0, (deadline - Date.now()) / 1000)
+      const capabilitiesRequest = new JensenMessage(CUSTOM_RECORDING_PROFILE_GET)
+      capabilitiesRequest.onstart = () => !signal?.aborted && sameSession() && remaining() > 0
+      const capabilities = await this.dispatchFirmwareReply(capabilitiesRequest, remaining(), 'qualifyNativeMicPcmVadObservation')
+      if (!capabilities || capabilities instanceof Error || !parseCustomRecordingProfileResponse(capabilities.body) ||
+          !sameSession() || signal?.aborted || remaining() <= 0) return null
+      const message = new JensenMessage(NATIVE_MIC_PCM_VAD_OBSERVATION_COMMAND)
+        .body(encodeNativeMicPcmVadObservationRequest())
+      message.onstart = () => !signal?.aborted && sameSession() && remaining() > 0
+      const reply = await this.dispatchFirmwareReply(message, remaining(), 'getNativeMicPcmVadObservation')
+      return !reply || reply instanceof Error || !sameSession() || signal?.aborted
+        ? null : parseNativeMicPcmVadObservationReply(reply.body)
     }).catch(() => null)
   }
 
