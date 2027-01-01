@@ -39,6 +39,24 @@ npm.cmd --prefix packages/jensen-protocol run build
 
 Keep device access under the application's single connection owner and serialized queue. Follow [the contributor guide](../../apps/electron/CONTRIBUTING.md) and [hardware-validation restrictions](../../docs/devices/README.md#safe-development-and-hardware-validation); do not run exploratory USB scripts against a connected device.
 
+## Native PCM activity on the H1E
+
+Call `JensenDevice.getNativeMicPcmVadObservation()` on the existing USB owner. In
+Next the equivalent preload API is `electronAPI.jensen.getNativeMicPcmVadObservation()`.
+The reader supports the exact H1E identities 394008 / 6.3.24 and 394024 / 6.3.40.
+It checks recording-profile capabilities on the same connection before reading
+F11A selector 03. An unsupported device, invalid reply or interrupted session
+returns `null`. A valid reply can report `ok`, `busy` or `unavailable`.
+
+An `ok` reply contains the callback count, cumulative stereo frames, last
+callback size, per-lane energy and the last frame's classifier result. Counters
+are unsigned 32-bit values. Compare successive counters within one connection
+and recording to establish that the result is advancing. Repeated idle samples
+can retain the last frame indefinitely. A 96-byte stereo PCM16 callback adds 24
+frames. Polling reads the existing observation and does not process an extra
+callback. `lastFrameActive` describes signal energy in that frame. It cannot
+label spoken words or identify which physical source supplied a lane.
+
 ## Firmware update boundary
 
 `getFirmwareUpdatePreflight()` performs serialized, sequence-correlated read-only

@@ -545,6 +545,15 @@ export function registerJensenHandlers(): void {
     firmwareSender(event)
     return serializeDeviceOperation(() => getJensenDevice().getTime())
   })
+  ipcMain.handle('jensen:getNativeMicPcmVadObservation', event => {
+    firmwareSender(event)
+    return serializeDeviceOperation(async () => {
+      const device = getJensenDevice()
+      if (event.sender.isDestroyed() || audioSession.snapshot().status !== 'idle' ||
+          device.isOperationInProgress() || getActiveTransferFilename() !== null) return null
+      return device.getNativeMicPcmVadObservation()
+    })
+  })
   ipcMain.handle('jensen:getFirmwareConsoleStatus', (event, request: unknown) => {
     firmwareSender(event)
     if (!isFirmwareConsoleRequest(request)) throw Error('Only help, version or uptime is supported')

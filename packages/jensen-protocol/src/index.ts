@@ -63,6 +63,14 @@ export { REALTIME_CHANNEL_METADATA_BYTES, REALTIME_CHANNEL_FRAME_BYTES, REALTIME
 export type { RealtimeChannelId, RealtimeChannelPcm, RealtimeChannelsTap } from './realtime-channels.js'
 export { FIRMWARE_CONSOLE_STATUS, FIRMWARE_CONSOLE_MAX_RESPONSE_BYTES, FIRMWARE_CONSOLE_REQUESTS,
   isFirmwareConsoleRequest, encodeFirmwareConsoleRequest, parseFirmwareConsoleStatus } from './firmware-console.js'
+export {
+  NATIVE_MIC_PCM_VAD_OBSERVATION_COMMAND, NATIVE_MIC_PCM_VAD_OBSERVATION_REQUEST_SELECTOR,
+  NATIVE_MIC_PCM_VAD_OBSERVATION_REPLY_BYTES, NATIVE_MIC_PCM_VAD_OBSERVATION_VERSION,
+  NATIVE_MIC_PCM_VAD_STATUS_OK, NATIVE_MIC_PCM_VAD_STATUS_BUSY, NATIVE_MIC_PCM_VAD_STATUS_UNAVAILABLE,
+  NATIVE_MIC_PCM_VAD_HAS_FRAME, NATIVE_MIC_PCM_VAD_ACTIVE, NATIVE_MIC_PCM_VAD_CLASSIFIER_ENABLED,
+  encodeNativeMicPcmVadObservationRequest, parseNativeMicPcmVadObservationReply,
+} from './native-mic-pcm-vad-observation.js'
+export type { NativeMicPcmVadStatus, NativeMicPcmVadObservation } from './native-mic-pcm-vad-observation.js'
 export type { FirmwareConsoleRequest, FirmwareConsoleStatus } from './firmware-console.js'
 export { OWNED_SCRATCH_UPLOAD_COMMAND, OWNED_SCRATCH_MAX_BYTES, OWNED_SCRATCH_MAX_CHUNK_BYTES, ownedScratchCrc32,
   ownedScratchFilename, isOwnedScratchUploadDescriptor, encodeOwnedScratchUpload, isOwnedScratchStatusBody, parseOwnedScratchUploadReply } from './owned-scratch-upload.js'
