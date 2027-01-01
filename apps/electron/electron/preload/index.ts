@@ -1522,6 +1522,7 @@ export interface ElectronAPI {
     getRecordingBackupPreflight: () => Promise<import('../../src/shared/device-recording-backup-preflight').DeviceRecordingBackupPreflightSummary>
     getProtocolDiagnostics: () => Promise<import('@hidock/jensen-protocol').ProtocolDiagnostics>
     getValidationMemory: () => Promise<{ main: { rss: number; heapTotal: number; heapUsed: number; external: number; arrayBuffers?: number }; processes: Array<{ pid: number; type: string; workingSetKB: number; privateKB: number }> } | null>
+    getNativeMicPcmVadObservation: () => Promise<import('@hidock/jensen-protocol').NativeMicPcmVadObservation | null>
     getFirmwareConsoleStatus: (request: import('@hidock/jensen-protocol').FirmwareConsoleRequest) => Promise<import('@hidock/jensen-protocol').FirmwareConsoleStatus | null>
     beginOwnedScratchUpload: (descriptor: DeviceScratchUploadDescriptor, assurance: DeviceScratchWriteAssurance) => Promise<DeviceScratchUploadResult>
     appendOwnedScratchUpload: (id: string, request: DeviceScratchAppend, assurance: DeviceScratchWriteAssurance) => Promise<DeviceScratchUploadResult>
@@ -2481,6 +2482,7 @@ const electronAPI: ElectronAPI = {
     getRecordingBackupPreflight: () => callIPC('jensen:getRecordingBackupPreflight'),
     getProtocolDiagnostics: () => callIPC('jensen:getProtocolDiagnostics'),
     getValidationMemory: () => callIPC('jensen:getValidationMemory'),
+    getNativeMicPcmVadObservation: () => callIPC('jensen:getNativeMicPcmVadObservation'),
     getFirmwareConsoleStatus: request => callIPC('jensen:getFirmwareConsoleStatus', request),
     beginOwnedScratchUpload: (descriptor, assurance) => callIPC('jensen:beginOwnedScratchUpload', descriptor, assurance),
     appendOwnedScratchUpload: (id, request, assurance) => callIPC('jensen:appendOwnedScratchUpload', id, request, assurance),
