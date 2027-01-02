@@ -27,7 +27,7 @@ describe('listHarnessInfos', () => {
     for (const id of ['gemini-api', 'ollama', 'openai-compatible', 'claude-code', 'codex', 'gemini-cli', 'kiro']) {
       expect(h.get(id)!.textCapable, id).toBe(true)
     }
-    for (const id of ['jev', 'local-onnx-embed', 'vibevoice', 'local-asr', 'gemini-transcribe']) {
+    for (const id of ['jev', 'local-onnx-embed', 'model-host', 'gemini-transcribe']) {
       expect(h.get(id)!.textCapable, id).toBe(false)
     }
   })

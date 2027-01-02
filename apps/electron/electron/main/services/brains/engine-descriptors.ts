@@ -25,30 +25,6 @@ export const ENGINE_DESCRIPTORS: readonly HarnessDescriptor[] = [
     modelSelectable: true
   },
   {
-    id: 'local-asr',
-    label: 'Local ASR (Cohere transcribe)',
-    kind: 'engine',
-    vendor: 'local',
-    dataLeavesMachine: false,
-    latency: 'heavy',
-    capabilities: caps('audio', 'timestamps', 'diarization'),
-    effort: { kind: 'none' },
-    needs: 'model-files',
-    modelSelectable: false
-  },
-  {
-    id: 'vibevoice',
-    label: 'VibeVoice (local)',
-    kind: 'engine',
-    vendor: 'local',
-    dataLeavesMachine: false,
-    latency: 'heavy',
-    capabilities: caps('audio', 'timestamps', 'diarization'),
-    effort: { kind: 'none' },
-    needs: 'model-files',
-    modelSelectable: false
-  },
-  {
     id: 'model-host',
     label: 'Model Host',
     kind: 'engine',
@@ -56,7 +32,7 @@ export const ENGINE_DESCRIPTORS: readonly HarnessDescriptor[] = [
     // Another machine of the owner's: the audio leaves this one.
     dataLeavesMachine: true,
     latency: 'heavy',
-    capabilities: caps('audio', 'diarization'),
+    capabilities: caps('audio', 'timestamps', 'diarization'),
     effort: { kind: 'none' },
     needs: 'running-server',
     modelSelectable: false

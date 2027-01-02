@@ -18,15 +18,11 @@ describe('Gemini model ids', () => {
 describe('languageFor', () => {
   it('passes a configured language through, in the form each engine needs', () => {
     expect(languageFor('gemini', 'es-AR')).toBe('es-AR')
-    expect(languageFor('local-asr', 'EN-us')).toBe('en')
-    expect(languageFor('vibevoice', 'ES')).toBe('es')
   })
 
   it('a blank setting asks each engine to detect, the way it always did', () => {
-    expect(DETECT_LANGUAGE).toEqual({ gemini: 'unknown', vibevoice: 'auto', 'local-asr': 'es' })
+    expect(DETECT_LANGUAGE).toEqual({ gemini: 'unknown' })
     expect(languageFor('gemini', '')).toBe('unknown')
-    expect(languageFor('vibevoice', undefined)).toBe('auto')
-    expect(languageFor('local-asr', '  ')).toBe('es')
   })
 })
 

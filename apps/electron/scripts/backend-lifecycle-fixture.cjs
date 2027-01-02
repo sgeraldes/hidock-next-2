@@ -52,8 +52,8 @@ if (!secondary) void (async () => {
     db.prepare(`INSERT OR IGNORE INTO recordings (id, filename, file_path, file_size, date_recorded, duration_seconds, status, location, transcription_status, source, on_local, on_device, is_imported, personal)
       VALUES (?, ?, ?, 1, '2026-10-05T13:00:00.000Z', 30, 'none', 'local-only', 'none', 'import', 1, 0, 1, ?)`).run(id, `${id}.wav`, join(root, 'missing-fixture-audio.wav'), personal)
   }
-  db.prepare("INSERT OR IGNORE INTO transcription_queue (id, recording_id, provider, status) VALUES ('unrelated-job', 'unrelated', 'vibevoice', 'pending')").run()
-  db.prepare("INSERT OR IGNORE INTO transcription_queue (id, recording_id, provider, status) VALUES ('cancelable-job', 'cancelable', 'vibevoice', 'pending')").run()
+  db.prepare("INSERT OR IGNORE INTO transcription_queue (id, recording_id, provider, status) VALUES ('unrelated-job', 'unrelated', 'remote-worker', 'pending')").run()
+  db.prepare("INSERT OR IGNORE INTO transcription_queue (id, recording_id, provider, status) VALUES ('cancelable-job', 'cancelable', 'remote-worker', 'pending')").run()
   const inventory = await api('/recordings?since=2026-10-05T03:00:00Z&until=2026-10-06T03:00:00Z&limit=50')
   assert.equal(inventory.recordings.some(row => row.id === 'excluded'), false)
   const client = spawn(process.execPath, [resolve(__dirname, 'backend-client.mjs'), lockPath, 'inventory', '2026-10-05T03:00:00Z', '2026-10-06T03:00:00Z'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -63,7 +63,7 @@ if (!secondary) void (async () => {
   assert.equal(clientCode, 0)
   assert.equal(JSON.parse(clientOutput).recordings.some(row => row.id === 'excluded'), false)
   assert.equal(clientOutput.includes(lock.token), false)
-  const submission = { recordingIds: ['selected'], provider: 'vibevoice', requestId: 'fixture-directed-request' }
+  const submission = { recordingIds: ['selected'], provider: 'remote-worker', requestId: 'fixture-directed-request' }
   const admitted = await api('/transcriptions', 'POST', submission)
   await until(async () => (await api('/transcriptions?ids=selected'))[0].jobs.some(job => job.status === 'failed'))
   const replay = await api('/transcriptions', 'POST', submission)

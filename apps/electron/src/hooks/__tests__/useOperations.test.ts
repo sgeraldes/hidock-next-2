@@ -85,11 +85,8 @@ global.window.electronAPI = {
           provider: 'gemini',
           geminiApiKey: 'test-api-key', // pragma: allowlist secret
           geminiModel: 'gemini-3-pro-preview',
-          localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
           localAsrHfToken: '',
-          localAsrVocabularyFile: 'vocabulary.json',
           localAsrDiarize: true,
-          localAsrNumBeams: 5,
           autoTranscribe: true,
           language: 'es'
         }
@@ -124,11 +121,8 @@ describe('useOperations', () => {
           provider: 'gemini',
           geminiApiKey: 'test-api-key', // pragma: allowlist secret
           geminiModel: 'gemini-3-pro-preview',
-          localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
           localAsrHfToken: '',
-          localAsrVocabularyFile: 'vocabulary.json',
           localAsrDiarize: true,
-          localAsrNumBeams: 5,
           autoTranscribe: true,
           language: 'es'
         }
@@ -298,6 +292,38 @@ describe('useOperations', () => {
       expect(mockAddToQueue).toHaveBeenCalledWith('queue-reprocess-1', 'rec-complete', 'completed.wav')
     })
 
+    it.each(['gemini', 'remote-worker', 'muse-voice', 'mai-transcribe-2'] as const)(
+      'preserves the configured %s provider for the primary re-transcribe action', async (provider) => {
+        vi.mocked(window.electronAPI.config.get).mockResolvedValue({
+          success: true,
+          data: {
+            transcription: {
+              provider,
+              transcriptionExecution: 'local',
+              geminiApiKey: 'gemini-test-key', // pragma: allowlist secret
+              localAsrHfToken: 'hf_test',
+              localAsrDiarize: true,
+              modelHostUrl: 'https://worker.example',
+              modelHostToken: 'worker-test-token', // pragma: allowlist secret
+              museVoiceApiKey: 'muse-test-key', // pragma: allowlist secret
+              maiTranscribeApiKey: 'mai-test-key', // pragma: allowlist secret
+              maiTranscribeEndpoint: 'https://mai.example/transcribe'
+            }
+          }
+        } as any)
+        const { result } = renderHook(() => useOperations())
+
+        await act(async () => {
+          expect(await result.current.queueTranscription({
+            id: `rec-${provider}`, filename: `${provider}.wav`, location: 'local-only', localPath: '/path/audio.wav',
+            syncStatus: 'synced', transcriptionStatus: 'complete', size: 1024, duration: 60, dateRecorded: new Date()
+          } as any)).toBe(true)
+        })
+
+        expect(mockReprocessWith).toHaveBeenCalledWith(`rec-${provider}`, provider)
+      }
+    )
+
     it('routes Transcribe on a no-speech recording through an explicit provider reprocess', async () => {
       // A clip skipped as too short (or silent) ends no_speech. Clicking
       // Transcribe on it is the user overriding that verdict, so it must reach
@@ -326,19 +352,36 @@ describe('useOperations', () => {
       expect(mockAddToQueueIPC).not.toHaveBeenCalled()
     })
 
-    it('queues local ASR transcription without a Gemini API key', async () => {
+    it('preserves the configured remote provider when Transcribe overrides a no-speech verdict', async () => {
+      vi.mocked(window.electronAPI.config.get).mockResolvedValue({
+        success: true,
+        data: { transcription: { provider: 'remote-worker', modelHostUrl: 'https://worker.example', modelHostToken: 'worker-test-token' } }
+      } as any)
+      const { result } = renderHook(() => useOperations())
+
+      await act(async () => {
+        expect(await result.current.queueTranscription({
+          id: 'rec-no-speech-remote', filename: 'short.wav', location: 'local-only', localPath: '/path/audio.wav',
+          syncStatus: 'synced', transcriptionStatus: 'no_speech', size: 1024, duration: 6, dateRecorded: new Date()
+        } as any)).toBe(true)
+      })
+
+      expect(mockReprocessWith).toHaveBeenCalledWith('rec-no-speech-remote', 'remote-worker')
+      expect(mockAddToQueueIPC).not.toHaveBeenCalled()
+    })
+
+    it('queues remote worker transcription without a Gemini API key', async () => {
       vi.mocked(window.electronAPI.config.get).mockResolvedValue({
         success: true,
         data: {
           transcription: {
-            provider: 'local-asr',
+            provider: 'remote-worker',
+            modelHostUrl: 'https://worker.example',
+            modelHostToken: 'worker-test-token',
             geminiApiKey: '',
             geminiModel: 'gemini-3-pro-preview',
-            localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
             localAsrHfToken: 'hf_test',
-            localAsrVocabularyFile: 'vocabulary.json',
             localAsrDiarize: true,
-            localAsrNumBeams: 5,
             autoTranscribe: true,
             language: 'es'
           }

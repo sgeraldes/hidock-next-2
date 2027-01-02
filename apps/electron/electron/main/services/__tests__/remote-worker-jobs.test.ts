@@ -76,10 +76,12 @@ it('reports a terminal host error without submitting or uploading another job', 
     return Response.json({ id: identity.id, status: 'failed', audioHash,
       error: 'Remote ASR accepts at most 60 minutes per job' })
   }) as typeof fetch
-  await expect(runRemoteWorkerJob({ path, base: 'http://127.0.0.1:8765', token: 'test',
+  const options = { path, base: 'http://127.0.0.1:8765', token: 'test',
     model: 'voice', timeoutMs: 1000, fetchFn, store: { load: () => identity, save: () => {} }
-  })).rejects.toThrow('Remote worker failed: Remote ASR accepts at most 60 minutes per job; automatic retry disabled')
-  expect(methods).toEqual(['GET', 'GET'])
+  }
+  await expect(runRemoteWorkerJob(options)).rejects.toThrow('Remote worker failed: Remote ASR accepts at most 60 minutes per job; automatic retry disabled')
+  await expect(runRemoteWorkerJob({ ...options, redactWorkerErrors: true })).rejects.toThrow(/^Remote worker failed; automatic retry disabled$/)
+  expect(methods).toEqual(['GET', 'GET', 'GET', 'GET'])
 })
 
 it.each(['running', 'unreachable'] as const)('does not create or upload a replacement when existing job is %s', async status => {

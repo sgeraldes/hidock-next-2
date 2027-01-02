@@ -332,7 +332,6 @@ export function Library() {
   // Centralized operations (downloads + transcriptions)
   const {
     queueTranscription,
-    reprocessWithVibeVoice,
     queueBulkTranscriptions,
     queueDownload,
     queueBulkDownloads,
@@ -3411,7 +3410,6 @@ export function Library() {
                             onMarkPersonal={() => handleMarkPersonalCallback(recording)}
                             onSetValueRating={(rating) => handleSetValueRatingCallback(recording, rating)}
                             onTranscribe={getSourceType(recording, artifactTypes) === 'audio' ? () => queueTranscription(recording) : undefined}
-                            onReprocessVibeVoice={getSourceType(recording, artifactTypes) === 'audio' ? () => reprocessWithVibeVoice(recording) : undefined}
                             onAskAssistant={() => handleAskAssistantCallback(recording)}
                             onGenerateOutput={() => handleGenerateOutputCallback(recording)}
                             isDownloading={isDeviceOnly(recording) && ['downloading', 'cancelling'].includes(
@@ -3488,7 +3486,6 @@ export function Library() {
                             onDelete={() => handleDeleteCallback(recording)}
                             onMarkPersonal={() => handleMarkPersonalCallback(recording)}
                             onTranscribe={getSourceType(recording, artifactTypes) === 'audio' ? () => queueTranscription(recording) : undefined}
-                            onReprocessVibeVoice={getSourceType(recording, artifactTypes) === 'audio' ? () => reprocessWithVibeVoice(recording) : undefined}
                             onAskAssistant={() => handleAskAssistantCallback(recording)}
                             onGenerateOutput={() => handleGenerateOutputCallback(recording)}
                             onNavigateToMeeting={handleNavigateToMeeting}
@@ -3567,9 +3564,6 @@ export function Library() {
                 : undefined}
               onTranscribe={selectedRecording && getSourceType(selectedRecording, artifactTypes) === 'audio'
                 ? () => queueTranscription(selectedRecording)
-                : undefined}
-              onReprocessVibeVoice={selectedRecording && getSourceType(selectedRecording, artifactTypes) === 'audio'
-                ? () => reprocessWithVibeVoice(selectedRecording)
                 : undefined}
               onDelete={() => {
                 if (selectedRecording) handleDeleteCallback(selectedRecording)

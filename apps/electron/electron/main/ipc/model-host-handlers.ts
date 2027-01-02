@@ -1,3 +1,4 @@
+import { TRANSCRIPTION_PROVIDER_IDS } from '../../../src/shared/transcription-providers'
 import { resolveAudioRoute } from '../services/audio-execution-route'
 import { REMOTE_ASR_MODELS } from '../../../src/shared/asr-models'
 /**
@@ -161,11 +162,10 @@ export function registerModelHostHandlers(): void {
   ipcMain.handle('model-host:test-audio', async (_event, raw: unknown) => {
     const config = getConfig().transcription
     try {
-      const draft = z.object({ provider: z.enum(['gemini', 'local-asr', 'vibevoice', 'remote-worker']).optional() }).parse(raw || {})
+      const draft = z.object({ provider: z.enum(TRANSCRIPTION_PROVIDER_IDS).optional() }).parse(raw || {})
       const provider = draft.provider || config.provider
       const route = await resolveAudioRoute({ provider, language: config.language,
-        location: provider === 'remote-worker' ? 'remote' : config.transcriptionExecution,
-        geminiModel: config.geminiModel, vibevoiceModel: config.vibevoiceModelId,
+        geminiModel: config.geminiModel,
         remoteAsrModel: config.remoteAsrModel,
         base: config.modelHostUrl, token: config.modelHostToken })
       return { success: true, route }

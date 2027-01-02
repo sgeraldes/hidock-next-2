@@ -1,3 +1,4 @@
+import type { RetiredAsrNotice, TranscriptionProvider } from '../shared/transcription-providers'
 /**
  * Database types matching SQLite schema
  *
@@ -257,7 +258,8 @@ export interface AppConfig {
     autoClipboard?: boolean
   }
   transcription: {
-    provider: 'gemini' | 'local-asr' | 'vibevoice' | 'remote-worker' | 'muse-voice' | 'mai-transcribe-2'
+    provider: TranscriptionProvider
+    retiredAsrNotice?: RetiredAsrNotice | null
     museVoiceApiKey?: string
     maiTranscribeApiKey?: string
     maiTranscribeEndpoint?: string
@@ -280,11 +282,8 @@ export interface AppConfig {
     summaryRetry?: Partial<import('../shared/summary-retry').SummaryRetrySettings>
     geminiApiKey: string
     geminiModel: string
-    localAsrPath: string
     localAsrHfToken: string
-    localAsrVocabularyFile: string
     localAsrDiarize: boolean
-    localAsrNumBeams: number
     speakerLinkingEnabled: boolean
     speakerLinkingPythonPath: string
     speakerLinkingWorkerPath: string

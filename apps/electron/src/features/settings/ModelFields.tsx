@@ -74,7 +74,6 @@ export function DiarizationCpuShare() {
   const concurrency = useConfigStore((s) => s.config?.transcription?.maxConcurrentRecordings) ?? 1
   const pauseBattery = useConfigStore((s) => s.config?.transcription?.pauseLocalOnBattery) !== false
   const pauseBusy = useConfigStore((s) => s.config?.transcription?.pauseLocalWhenBusy) !== false
-  const localFallback = useConfigStore((s) => s.config?.transcription?.modelHostLocalFallback) === true
   const idleSeconds = useConfigStore((s) => s.config?.transcription?.localModelIdleSeconds) ?? 60
   useEffect(() => {
     let active = true
@@ -153,13 +152,6 @@ export function DiarizationCpuShare() {
           <option value={1}>1 · Balanced</option><option value={2}>2 · Cloud / remote overlap</option>
         </select>
       </div>
-      <label className="flex w-full items-center gap-2 text-sm">
-        <input type="checkbox" checked={localFallback} onChange={(event) => {
-          void updateConfig('transcription', { modelHostLocalFallback: event.target.checked })
-            .catch(() => toast.error('Could not change the fallback policy'))
-        }} />
-        Allow local processing when the remote worker is unavailable
-      </label>
       {([
         ['pauseLocalOnBattery', pauseBattery, 'Pause local models on battery power'],
         ['pauseLocalWhenBusy', pauseBusy, 'Wait while other CPU work exceeds 80%'],
@@ -256,15 +248,6 @@ export function AudioExecutionSettings({ provider }: { provider?: string }) {
       }}>{preparing ? 'Preparing…' : 'Prepare model'}</button>
       {!paired && !checking && <p className="text-xs text-muted-foreground">Pair a model host in remote processing settings to prepare models.</p>}
     </div>}
-    <label htmlFor="audioExecution" className="text-sm font-medium">Transcription execution</label>
-    <select id="audioExecution" className="ml-3 rounded-md border border-input bg-background px-2 py-1 text-sm"
-      value={remoteDefault ? 'remote' : config.transcriptionExecution || 'local'} disabled={remoteDefault}
-      onChange={event => { setResult(''); void updateConfig('transcription', {
-        transcriptionExecution: event.target.value as 'local' | 'remote' | 'auto'
-      }).then(() => setResult('Saved. Applies to the next transcription.')).catch(() => setResult('Could not save execution location.')) }}>
-      <option value="local">This computer</option><option value="remote">Remote worker</option>
-      <option value="auto">Auto · prefer remote</option>
-    </select>
     <div className="flex items-center gap-3">
       <label htmlFor="audioLanguage" className="text-sm">Audio language</label>
       <input id="audioLanguage" maxLength={4} className="w-20 rounded-md border border-input bg-background px-2 py-1 text-sm"
@@ -277,7 +260,7 @@ export function AudioExecutionSettings({ provider }: { provider?: string }) {
     {audio8LanguageUnsupported && <p role="alert" className="text-sm text-amber-500">
       Audio8 supports English and Chinese only. Choose en or zh before testing or transcribing; automatic language and Spanish are unsupported.
     </p>}
-    <p className="text-xs text-muted-foreground">Remote failures pause processing. Auto can use this computer only when local fallback is enabled. Existing remote jobs are resumed without starting a local duplicate.</p>
+    <p className="text-xs text-muted-foreground">Existing remote jobs resume on the paired worker.</p>
     <button type="button" disabled={testing || savingModel || audio8LanguageUnsupported} className="rounded-md border border-input px-2 py-1 text-sm focus-visible:ring-2 focus-visible:ring-ring"
       onClick={async () => { setTesting(true); try {
         const response = await window.electronAPI.modelHost.testAudio({ provider: provider || config.provider })

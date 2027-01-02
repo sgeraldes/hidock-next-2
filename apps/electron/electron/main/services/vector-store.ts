@@ -4,6 +4,7 @@
  */
 
 import { getDatabase, getDatabasePath, isRecordingProcessable, queryOne, runMany, acquireOrganizationCheckpointBudget } from './database'
+import { isPrivateAgentRecording } from './agent-transcription-privacy'
 import { dirname, join } from 'path'
 import { existsSync, unlinkSync } from 'fs'
 import {
@@ -1409,6 +1410,7 @@ class VectorStore {
       LEFT JOIN recordings r ON r.id = t.recording_id
       WHERE COALESCE(r.personal, 0) = 0
         AND r.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM agent_transcription_privacy a WHERE a.recording_id = t.recording_id)
         AND (NOT EXISTS (
           SELECT 1 FROM vector_embeddings v WHERE v.recording_id = t.recording_id AND v.embed_provider = ?
         ) OR EXISTS (
@@ -1471,7 +1473,7 @@ class VectorStore {
           // an exclusion committing during THIS row's own chunking window also
           // blocks the send (the per-row check above closes the window opened by
           // PRIOR rows' awaits; this closes the window inside indexTranscript).
-          shouldGenerate: () => isRecordingEligible(row.recording_id),
+          shouldGenerate: () => isRecordingEligible(row.recording_id) && !isPrivateAgentRecording(row.recording_id),
           // P2 (round-3) — post-await defense: a hard purge / trash /
           // mark-personal landing DURING the embeddings await is re-checked
           // adjacent to the write (inside indexTranscript, after embeddings,

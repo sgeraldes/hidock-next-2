@@ -12,8 +12,9 @@ vi.mock('../file-storage', () => ({ getDatabasePath: () => paths.db }))
 vi.mock('../sqlite-backup-host', () =>
   import('./helpers/in-process-sqlite-backup-host').then((m) => m.inProcessSqliteBackupHost())
 )
-import { initializeDatabase, closeDatabase, run, queryOne } from '../database'
+import { initializeDatabase, closeDatabase, getFailedTranscriptsForReanalysis, run, queryOne } from '../database'
 import { storeDiarizedSegments, getDiarizedSegments } from '../diarization-store'
+import { isPrivateAgentRecording, markAgentRecordingPrivate } from '../agent-transcription-privacy'
 beforeAll(async () => { await initializeDatabase() })
 afterAll(() => { closeDatabase(); rmSync(dir, { recursive: true }) })
 
@@ -34,12 +35,30 @@ it('stores independent acoustic turns, replaces atomically, rejects bad timestam
 it('migrates a v74 database through the restore-point boundary without losing audio/text', async () => {
   run(`INSERT INTO transcripts (id, recording_id, full_text) VALUES ('trans-rec', 'rec', 'preserved')`)
   run('DROP TABLE diarized_segments')
+  run('DROP TABLE agent_transcription_privacy')
   run('DELETE FROM schema_version')
   run('INSERT INTO schema_version (version) VALUES (74)')
   closeDatabase()
   await initializeDatabase()
-  expect(queryOne<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')?.version).toBe(75)
+  expect(queryOne<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')?.version).toBeGreaterThanOrEqual(75)
   expect(getDiarizedSegments('rec')).toEqual([])
   expect(queryOne<{ full_text: string }>('SELECT full_text FROM transcripts WHERE recording_id = ?', ['rec'])?.full_text).toBe('preserved')
-  expect(readdirSync(dir).some(file => file.includes('pre-v75'))).toBe(true)
+  expect(readdirSync(dir).some(file => file.includes('pre-v76'))).toBe(true)
+})
+
+it('migrates the v75 public schema, preserves existing transcripts, and applies durable agent privacy', async () => {
+  run('DROP TABLE agent_transcription_privacy')
+  run('DELETE FROM schema_version')
+  run('INSERT INTO schema_version (version) VALUES (75)')
+  closeDatabase()
+  await initializeDatabase()
+  expect(queryOne<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')?.version).toBeGreaterThanOrEqual(76)
+  expect(isPrivateAgentRecording('rec')).toBe(false)
+  expect((await getFailedTranscriptsForReanalysis(10)).map(row => row.recording_id)).toContain('rec')
+  markAgentRecordingPrivate('rec')
+  closeDatabase()
+  await initializeDatabase()
+  expect(isPrivateAgentRecording('rec')).toBe(true)
+  expect((await getFailedTranscriptsForReanalysis(10)).map(row => row.recording_id)).not.toContain('rec')
+  expect(queryOne<{ full_text: string }>('SELECT full_text FROM transcripts WHERE recording_id = ?', ['rec'])?.full_text).toBe('preserved')
 })

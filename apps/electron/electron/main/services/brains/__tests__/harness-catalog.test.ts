@@ -24,14 +24,14 @@ describe('harness catalog', () => {
   })
 
   it('finds a harness by id, and null for an id it does not know', () => {
-    expect(findHarness('vibevoice')?.kind).toBe('engine')
+    expect(findHarness('model-host')?.kind).toBe('engine')
     expect(findHarness('jev')).toBe(JEV_DESCRIPTOR)
     expect(findHarness('nope')).toBeNull()
   })
 
   it('says which audio engines give timestamps and speakers', () => {
     const asr = (id: string) => findHarness(id)!
-    for (const id of ['gemini-transcribe', 'vibevoice']) {
+    for (const id of ['gemini-transcribe', 'model-host']) {
       expect(asr(id).capabilities.has('timestamps'), id).toBe(true)
       expect(asr(id).capabilities.has('diarization'), id).toBe(true)
     }
@@ -42,15 +42,13 @@ describe('harness catalog', () => {
 
   it('offers only harnesses that satisfy every capability asked for', () => {
     const transcribers = harnessesWith(['audio', 'timestamps', 'diarization']).map((d) => d.id).sort()
-    expect(transcribers).toEqual(['gemini-transcribe', 'local-asr', 'vibevoice'])
+    expect(transcribers).toEqual(['gemini-transcribe', 'model-host'])
     const embedders = harnessesWith(['embedding']).map((d) => d.id).sort()
     expect(embedders).toEqual(['gemini-api', 'local-onnx-embed', 'model-host-embed', 'ollama', 'openai-compatible'])
     expect(harnessesWith(['classification']).map((d) => d.id)).toEqual(['jev'])
   })
 
   it('keeps audio engines that run on this machine local, and marks the network ones', () => {
-    expect(findHarness('local-asr')!.dataLeavesMachine).toBe(false)
-    expect(findHarness('vibevoice')!.dataLeavesMachine).toBe(false)
     expect(findHarness('pyannote-onnx')!.dataLeavesMachine).toBe(false)
     expect(findHarness('gemini-transcribe')!.dataLeavesMachine).toBe(true)
     // The Model Host is another machine: the audio leaves this one.

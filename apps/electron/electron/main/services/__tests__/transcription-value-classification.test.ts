@@ -69,7 +69,7 @@ const mockGetValueExcludedRecordingIds = vi.fn((..._args: any[]) => new Set<stri
 const mockIsRecordingGraphIngestable = vi.fn((..._args: any[]) => true)
 const mockRun = vi.fn()
 const mockBrainGenerate = vi.fn()
-// The local-asr fake child process returns this as the transcript text. The
+// The fake Model Host returns this as the transcript text. The
 // default is the historical short string (under detectActionables' 100-word
 // minimum, so the pre-existing tests never reach the brain call); the
 // actionable-gate tests swap in a long transcript.
@@ -77,49 +77,17 @@ let mockAsrText = 'Reunion breve sobre el estado del proyecto.'
 
 let mockConfig: any = {
   transcription: {
-    provider: 'local-asr',
+    provider: 'remote-worker',
     geminiApiKey: 'test-api-key', // pragma: allowlist secret
     geminiModel: 'gemini-2.0-flash',
     language: 'es',
     autoTranscribe: false,
-    localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-    localAsrVocabularyFile: 'vocabulary.json',
+    modelHostUrl: 'https://worker.example',
+    modelHostToken: 'fixture-token',
     localAsrDiarize: true,
-    localAsrNumBeams: 5,
     valueClassificationEnabled: true,
     valueClassificationMinConfidence: 0.6
   }
-}
-
-function makeFakeChildProcess(stdout: string, code: number = 0) {
-  const listeners: Record<string, ((...args: any[]) => void)[]> = {}
-  function on(event: string, cb: (...args: any[]) => void) {
-    if (!listeners[event]) listeners[event] = []
-    listeners[event].push(cb)
-    return fakeChild
-  }
-  function emit(event: string, ...args: any[]) {
-    ;(listeners[event] || []).forEach((fn) => fn(...args))
-  }
-  const fakeStdout = {
-    on(event: string, cb: (...args: any[]) => void) {
-      if (event === 'data') Promise.resolve().then(() => cb(Buffer.from(stdout)))
-      return fakeStdout
-    }
-  }
-  const fakeStderr = {
-    setEncoding(_enc: string) {
-      return fakeStderr
-    },
-    on(_event: string, _cb: (...args: any[]) => void) {
-      return fakeStderr
-    }
-  }
-  const fakeChild = { stdout: fakeStdout, stderr: fakeStderr, on }
-  Promise.resolve()
-    .then(() => Promise.resolve())
-    .then(() => emit('close', code))
-  return fakeChild
 }
 
 vi.mock('../database', () => ({
@@ -203,9 +171,9 @@ vi.mock('@google/generative-ai', () => {
   return { GoogleGenerativeAI: MockGoogleGenerativeAI }
 })
 
-// eslint-disable-next-line require-yield -- the default engine of this suite is never reached (local-asr provider)
+// eslint-disable-next-line require-yield -- the default engine of this suite is never reached (Model Host provider)
 const engineNotUsed = async function* (): AsyncGenerator<any> {
-  throw new Error('not used in this suite (local-asr provider)')
+  throw new Error('not used in this suite (Model Host provider)')
 }
 let mockGeminiEngineImpl: (...args: any[]) => AsyncGenerator<any> = engineNotUsed
 
@@ -259,16 +227,18 @@ vi.mock('../recorded-audio-state', () => ({
   }
 }))
 
-// ADV40-1 (round-42) — a NAMED spy so a test can assert the transcription
-// provider (local-asr via spawn) is NEVER invoked for an ineligible recording.
-const mockSpawn = vi.fn((..._args: any[]) =>
-  makeFakeChildProcess(
-    JSON.stringify({ text: mockAsrText, language: 'es', duration_seconds: 5, processing_time_seconds: 1 })
-  )
-)
-vi.mock('child_process', () => ({
-  execFile: vi.fn(),
-  spawn: (...args: any[]) => mockSpawn(...args)
+const mockRemoteJob = vi.fn(async () => ({ text: mockAsrText, language: 'es', segments: [] }))
+vi.mock('../remote-worker-jobs', () => ({ runRemoteWorkerJob: () => mockRemoteJob() }))
+vi.mock('../remote-job-checkpoints', () => ({
+  remoteJobCheckpoints: () => ({}),
+  listRecoverableRemoteJobs: () => []
+}))
+vi.mock('../model-host-transport', () => ({
+  modelHostFetch: vi.fn(async () => new Response(JSON.stringify({
+    protocolVersion: 1, stages: ['transcription'],
+    models: ['CohereLabs/cohere-transcribe-03-2026'],
+    defaultAsrModel: 'CohereLabs/cohere-transcribe-03-2026'
+  })))
 }))
 
 // detectActionables goes through the brains registry (getBrainRegistry ->
@@ -317,15 +287,14 @@ import { recordHarnessUsage } from '../brains/harness-usage'
 function resetConfig(overrides: Partial<typeof mockConfig.transcription> = {}) {
   mockConfig = {
     transcription: {
-      provider: 'local-asr',
+      provider: 'remote-worker',
       geminiApiKey: 'test-api-key', // pragma: allowlist secret
       geminiModel: 'gemini-2.0-flash',
       language: 'es',
       autoTranscribe: false,
-      localAsrPath: 'G:\\Code\\claude-plugins\\plugins\\mcp-asr',
-      localAsrVocabularyFile: 'vocabulary.json',
+      modelHostUrl: 'https://worker.example',
+      modelHostToken: 'fixture-token',
       localAsrDiarize: true,
-      localAsrNumBeams: 5,
       valueClassificationEnabled: true,
       valueClassificationMinConfidence: 0.6,
       ...overrides
@@ -547,7 +516,7 @@ describe('transcribeRecording — captureId flow + event emit gating', () => {
       const { transcribeManually } = await import('../transcription')
       await transcribeManually('rec-fresh')
       expect(mockInsertTranscript).not.toHaveBeenCalled()
-      expect(mockSpawn).not.toHaveBeenCalled()
+      expect(mockRemoteJob).not.toHaveBeenCalled()
       expect(mockQueryOne).toHaveBeenCalledWith('SELECT full_text FROM transcripts WHERE recording_id = ?', ['rec-fresh'])
     } finally { mockReadStageCheckpoint.mockReturnValue(undefined) }
   })
@@ -577,34 +546,6 @@ describe('transcribeRecording — captureId flow + event emit gating', () => {
     const { completeProcessingRun } = await import('../database')
     expect(vi.mocked(completeProcessingRun).mock.calls.some(([id, details]) =>
       id === 'run-pipeline' && details?.status === 'completed')).toBe(false)
-  })
-
-  it.each(['vibevoice', 'local-asr'])('cancels a CPU-only %s worker even when termination reports exit code zero', async (provider) => {
-    resetConfig({ provider, localComputeAccelerator: 'cpu', pauseLocalWhenBusy: false,
-      pauseLocalOnBattery: false })
-    const { EventEmitter } = await import('events')
-    const child = new EventEmitter() as any
-    child.stdout = new EventEmitter()
-    child.stderr = new EventEmitter()
-    child.stderr.setEncoding = vi.fn()
-    child.kill = vi.fn(() => { queueMicrotask(() => child.emit('close', 0)); return true })
-    let entered!: () => void
-    const started = new Promise<void>(resolve => { entered = resolve })
-    mockSpawn.mockImplementationOnce(() => { entered(); return child })
-    const { transcribeManually, cancelTranscription } = await import('../transcription')
-    const pending = transcribeManually('rec-fresh')
-    try {
-      await started
-      expect((mockSpawn.mock.calls[0] as any[])[2].env.ASR_DEVICE).toBe('cpu')
-      cancelTranscription('rec-fresh')
-      await expect(pending).resolves.toBeUndefined()
-      expect(child.kill).toHaveBeenCalledOnce()
-      expect(mockGenerateContent).not.toHaveBeenCalled()
-      expect(mockInsertTranscript).not.toHaveBeenCalled()
-    } finally {
-      child.emit('close', 0)
-      await pending.catch(() => undefined)
-    }
   })
 
   it('emits capture:value-classified when the fresh classification resolves to garbage', async () => {
@@ -887,7 +828,7 @@ describe('transcribeRecording — ARF-3 in-flight trash stops post-analysis deri
 // ADV40-1 (round-42) — recordings:transcribe / the queue MUST check eligibility
 // BEFORE any provider call. A soft-deleted / personal / value-excluded /
 // hard-purged recording (or an eligibility lookup that fails closed) must reach
-// NEITHER the transcription provider (local-asr spawn) NOR Gemini analysis — the
+// NEITHER the transcription provider (Model Host client) NOR Gemini analysis — the
 // later post-analysis gate only blocks PERSISTENCE, it cannot un-send excluded
 // audio/transcript to an external LLM.
 // ---------------------------------------------------------------------------
@@ -895,7 +836,7 @@ describe('transcribeRecording — ARF-3 in-flight trash stops post-analysis deri
 describe('transcribeRecording — ADV40-1 eligibility BEFORE the provider', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    resetConfig() // provider: 'local-asr'
+    resetConfig() // provider: 'remote-worker'
     mockIsRecordingEligible.mockReset() // restore the () => true default
     mockIsValueExcludedRecording.mockReturnValue(false)
     mockIsRecordingProcessable.mockReturnValue(true)
@@ -922,7 +863,7 @@ describe('transcribeRecording — ADV40-1 eligibility BEFORE the provider', () =
     const { transcribeManually } = await import('../transcription')
     await transcribeManually('rec-elig')
 
-    expect(mockSpawn).toHaveBeenCalled() // local-asr transcription provider
+    expect(mockRemoteJob).toHaveBeenCalled() // Model Host transcription provider
     expect(mockGenerateContent).toHaveBeenCalled() // Gemini analysis
     expect(mockInsertTranscript).toHaveBeenCalled() // and it persisted normally
   })
@@ -939,7 +880,7 @@ describe('transcribeRecording — ADV40-1 eligibility BEFORE the provider', () =
     await transcribeManually('rec-elig')
 
     // Neither provider was invoked — no excluded audio/transcript left the app.
-    expect(mockSpawn).not.toHaveBeenCalled()
+    expect(mockRemoteJob).not.toHaveBeenCalled()
     expect(mockGenerateContent).not.toHaveBeenCalled()
     // Nothing was persisted and the row was never even flipped to 'processing'.
     expect(mockInsertTranscript).not.toHaveBeenCalled()

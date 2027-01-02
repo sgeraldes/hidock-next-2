@@ -36,7 +36,8 @@ export function useOperations() {
     try {
       const result = await window.electronAPI.config.get()
       const config = result?.success ? (result.data as AppConfig) : null
-      const provider = config?.transcription?.provider || 'gemini'
+      const transcription = config?.transcription
+      const provider = transcription?.provider || 'gemini'
       if ((provider === 'muse-voice' && !config?.transcription.museVoiceApiKey?.trim()) ||
           (provider === 'mai-transcribe-2' && (!config?.transcription.maiTranscribeApiKey?.trim() || !config?.transcription.maiTranscribeEndpoint?.trim()))) {
         toast({ title: 'Cloud transcription not configured', description: 'Add the selected provider credentials in Settings → Transcription → Cloud ASR.', variant: 'error' })
@@ -55,27 +56,9 @@ export function useOperations() {
         }
       }
 
-      if (provider === 'local-asr') {
-        const asrPath = config?.transcription?.localAsrPath
-        if (!asrPath || asrPath.trim() === '') {
-          toast({
-            title: 'ASR path required',
-            description: 'Please configure the Local ASR MCP path in Settings before transcribing.',
-            variant: 'error'
-          })
-          return false
-        }
-
-        const diarize = config?.transcription?.localAsrDiarize !== false
-        const hfToken = config?.transcription?.localAsrHfToken
-        if (diarize && (!hfToken || hfToken.trim() === '')) {
-          toast({
-            title: 'Hugging Face token required',
-            description: 'Please configure your Hugging Face token in Settings or disable speaker diarization.',
-            variant: 'error'
-          })
-          return false
-        }
+      if (provider === 'remote-worker' && (!transcription?.modelHostUrl?.trim() || !transcription?.modelHostToken?.trim())) {
+        toast({ title: 'Remote worker not configured', description: 'Pair a Model Host in Settings before transcribing.', variant: 'error' })
+        return false
       }
 
       return true
@@ -117,10 +100,7 @@ export function useOperations() {
         const configuredProvider = configResult?.success
           ? (configResult.data as AppConfig)?.transcription?.provider
           : undefined
-        const provider = configuredProvider === 'local-asr' || configuredProvider === 'vibevoice'
-          ? configuredProvider
-          : 'gemini'
-        const result = await window.electronAPI.recordings.reprocessWith(recording.id, provider)
+        const result = await window.electronAPI.recordings.reprocessWith(recording.id, configuredProvider || 'gemini')
         if (!result?.success || !result.queueItemId) {
           toast({
             title: 'Failed to re-transcribe',
@@ -151,34 +131,6 @@ export function useOperations() {
       return false
     }
   }, [addToQueue, validateTranscriptionConfig])
-
-  const reprocessWithVibeVoice = useCallback(async (recording: UnifiedRecording) => {
-    if (!hasLocalPath(recording)) {
-      toast({ title: 'Cannot re-transcribe', description: 'File not available locally. Download first.', variant: 'error' })
-      return false
-    }
-    if (recording.transcriptionStatus === 'processing') {
-      toast({ title: 'Already in progress', description: getDisplayTitle(recording).primaryText })
-      return false
-    }
-
-    try {
-      const result = await window.electronAPI.recordings.reprocessWith(recording.id, 'vibevoice')
-      if (!result?.success) {
-        toast({ title: 'Failed to re-transcribe', description: result?.error || 'Could not queue VibeVoice', variant: 'error' })
-        return false
-      }
-      if (result.queueItemId) {
-        addToQueue(result.queueItemId, recording.id, recording.filename)
-      }
-      toast({ title: 'Re-transcribing with VibeVoice', description: getDisplayTitle(recording).primaryText })
-      return true
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Unknown error'
-      toast({ title: 'Failed to re-transcribe', description: msg, variant: 'error' })
-      return false
-    }
-  }, [addToQueue])
 
   const queueBulkTranscriptions = useCallback(async (recordings: UnifiedRecording[]) => {
     const eligible = recordings.filter(
@@ -434,7 +386,6 @@ export function useOperations() {
   return {
     // Transcription
     queueTranscription,
-    reprocessWithVibeVoice,
     queueBulkTranscriptions,
     cancelTranscription,
     cancelAllTranscriptions,

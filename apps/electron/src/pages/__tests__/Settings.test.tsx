@@ -111,7 +111,7 @@ beforeEach(() => {
 })
 
 
-/** Transcription is a list of panes (Pipeline, Gemini, Local ASR, Live); open one. */
+/** Transcription is a list of panes (Pipeline, Gemini, Cloud ASR, Live); open one. */
 function openTranscriptionPane(name: RegExp) {
   const list = screen.getByRole('listbox', { name: 'Transcription' })
   fireEvent.click(within(list).getByRole('option', { name }))
@@ -497,18 +497,15 @@ describe('Settings Page', () => {
     render(<Settings />)
     const provider = screen.getByLabelText('Default service') as HTMLSelectElement
     expect(provider.tagName).toBe('SELECT')
-    expect(Array.from(provider.options).map((o) => o.value)).toEqual(['gemini', 'muse-voice', 'mai-transcribe-2', 'remote-worker', 'local-asr', 'vibevoice'])
+    expect(Array.from(provider.options).map((o) => o.value)).toEqual(['gemini', 'muse-voice', 'mai-transcribe-2', 'remote-worker'])
     expect(screen.getByLabelText('Skip clips shorter than')).toBeInTheDocument()
     expect(screen.getByLabelText('Transcribe new recordings automatically')).toBeInTheDocument()
 
-    fireEvent.change(provider, { target: { value: 'local-asr' } })
+    fireEvent.change(provider, { target: { value: 'remote-worker' } })
     // Every service keeps its settings, whichever is the default.
     openTranscriptionPane(/^Gemini/)
     expect(screen.getByLabelText('Gemini API Key')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: /^Gemini/ })).not.toHaveTextContent('In use')
-    openTranscriptionPane(/^Local ASR/)
-    expect(screen.getByLabelText('ASR MCP project path')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: /Local ASR and VibeVoice/ })).toHaveTextContent('In use')
   })
 
   it('shows the speaker identification model in Speakers and voices, not under the provider', () => {

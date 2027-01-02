@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
 const root = mkdtempSync(join(tmpdir(), 'hidock-backend-fixture-'))
 mkdirSync(join(root, 'profile'))
-writeFileSync(join(root, 'profile', 'config.json'), JSON.stringify({ storage: { dataPath: join(root, 'storage') }, device: { autoConnect: false, autoDownload: false }, transcription: { provider: 'vibevoice', autoTranscribe: false, speakerEngine: 'off' }, brains: { enabled: { 'gemini-api': false, ollama: false, 'local-onnx-embed': false } }, features: { preset: 'custom', flags: { calendar: false, 'device-sync': false, 'clipboard-capture': false, 'context-graph': false } } }))
+writeFileSync(join(root, 'profile', 'config.json'), JSON.stringify({ storage: { dataPath: join(root, 'storage') }, device: { autoConnect: false, autoDownload: false }, transcription: { provider: 'remote-worker', autoTranscribe: false, speakerEngine: 'off' }, brains: { enabled: { 'gemini-api': false, ollama: false, 'local-onnx-embed': false } }, features: { preset: 'custom', flags: { calendar: false, 'device-sync': false, 'clipboard-capture': false, 'context-graph': false } } }))
 async function run() {
   const env = { ...process.env, HIDOCK_BACKEND_FIXTURE_ROOT: root }
   delete env.ELECTRON_RUN_AS_NODE

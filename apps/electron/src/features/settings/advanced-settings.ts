@@ -41,16 +41,6 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
     detail: 'Also describes images. The transcription model is chosen on Transcription > Gemini.'
   },
   {
-    section: 'transcription', key: 'vibevoiceModelId', group: 'AI models', kind: 'text',
-    label: 'VibeVoice model',
-    detail: 'The Hugging Face model the VibeVoice engine loads.'
-  },
-  {
-    section: 'transcription', key: 'vibevoiceDevice', group: 'AI models', kind: 'text',
-    label: 'VibeVoice device',
-    detail: 'Where VibeVoice runs: cuda:0 for the first NVIDIA GPU, cpu otherwise. This PC has an AMD GPU, so cuda does not apply here.'
-  },
-  {
     section: 'transcription', key: 'valueClassificationMinConfidence', group: 'Ratings', kind: 'number', min: 0, max: 1, step: 0.05,
     label: 'Rating confidence floor',
     detail: 'A rating below this confidence is not applied; the recording stays unrated.'

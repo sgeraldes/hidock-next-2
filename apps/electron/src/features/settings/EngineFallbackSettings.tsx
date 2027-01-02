@@ -15,8 +15,6 @@ const buttonClass = 'rounded border border-input px-2 py-1 text-xs disabled:opac
 /**
  * Settings > Transcription > Pipeline: what happens when a transcription fails.
  * The engines run in this order; one that cannot run now is skipped and noted.
- * Asked by the owner on 15-oct-2026: retry by error, then move to the Model Host
- * or this computer, and never give up easily.
  */
 export function EngineFallbackSettings() {
   const transcription = useConfigStore((s) => s.config?.transcription)
@@ -57,6 +55,7 @@ export function EngineFallbackSettings() {
     saveChain(next)
   }
   const reasonFor = (entry: string) => availability?.find((item) => item.entry === entry)?.unavailableReason
+    ?? (entry.startsWith('local:') ? 'This local engine requires its independent HiDock runtime' : null)
   const options = ENGINE_OPTIONS.filter((option) => !chain.includes(option.value))
 
   return (
@@ -65,7 +64,7 @@ export function EngineFallbackSettings() {
         <h3 className="text-sm font-medium">When transcription fails</h3>
         <p className="text-xs text-muted-foreground">
           Each engine is tried in this order. An engine is repeated when its error allows it, and skipped when it cannot
-          run now (no key, the Model Host is paused or off, the local runner is missing). Every attempt is kept with its
+          run now (no key, the Model Host is paused or off, a saved engine needs a different HiDock runtime). Every attempt is kept with its
           reason in the recording.
         </p>
       </div>
@@ -86,7 +85,7 @@ export function EngineFallbackSettings() {
               <span className="min-w-0 flex-1">
                 {engineOptionLabel(entry)}
                 <span className="ml-2 text-xs text-muted-foreground">
-                  {availability === null ? '' : reason ? `Unavailable now: ${reason}` : 'Available'}
+                  {reason ? `Unavailable now: ${reason}` : availability === null ? '' : 'Available'}
                 </span>
               </span>
               <button type="button" className={buttonClass} disabled={saving || index === 0}
@@ -110,7 +109,8 @@ export function EngineFallbackSettings() {
         <button type="button" className={buttonClass} disabled={saving || !adding}
           onClick={() => { saveChain([...chain, adding]); setAdding('') }}>Add</button>
         <button type="button" className={buttonClass} disabled={saving}
-          onClick={() => saveChain([...DEFAULT_ENGINE_CHAIN_ENTRIES])}>Use the measured order</button>
+          onClick={() => saveChain([...DEFAULT_ENGINE_CHAIN_ENTRIES,
+            ...chain.filter(entry => !ENGINE_OPTIONS.some(option => option.value === entry))])}>Use the measured order</button>
         <button type="button" className={buttonClass} disabled={saving} onClick={refresh}>Check availability</button>
       </div>
 

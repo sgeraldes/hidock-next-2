@@ -2,6 +2,7 @@ import { getEventBus } from './event-bus'
 import { recoverRemoteJobs, cancelRecoveredRemote, stopRemoteRecovery } from './remote-job-recovery'
 import { createRemoteRecoverySupervisor } from './remote-recovery-supervisor'
 import { resolveAudioRoute } from './audio-execution-route'
+import { isTranscriptionProvider, isRetiredTranscriptionProvider, type TranscriptionProvider } from '../../../src/shared/transcription-providers'
 import { chainForRequest, chainSettingsFromConfig, EngineChainExhaustedError, engineLabel, formatEngineStep, runEngineChain, type EngineAttempt, type EngineStep } from './transcription-engine-chain'
 import {
   CredentialRefusals,
@@ -23,7 +24,7 @@ import { checkModelHost } from './model-host-client'
 import { transcribeCloudFile, type CloudAsrProvider } from './cloud-asr/file-pipeline'
 import { runRemoteWorkerJob, type RemoteAudioChannelMap } from './remote-worker-jobs'
 import { createHash } from 'crypto'
-import { remoteJobCheckpoints, hasRemoteJobIdentity } from './remote-job-checkpoints'
+import { remoteJobCheckpoints } from './remote-job-checkpoints'
 import { isNativeFileManualOnly } from './device-native-file-policy'
 import {
   GeminiEngine,
@@ -40,9 +41,8 @@ import {
 import { getBrainRegistry, getBrainRouter, resolveGeminiApiKey, type BrainId } from './brains'
 import { readFile, readFileSync, existsSync } from 'fs'
 import { promisify } from 'util'
-import { spawn } from 'child_process'
-import { join, isAbsolute } from 'path'
-import { freemem, tmpdir } from 'os'
+import { join } from 'path'
+import { tmpdir } from 'os'
 import { inspectStoredAudio, prepareStoredAudioChannels } from './stored-audio-channels'
 import { RecordedAudioState } from './recorded-audio-state'
 import { transcribePreparedChannels } from './recorded-audio-transcription'
@@ -50,119 +50,11 @@ import { combineChannelActivity, recordedAudioRemoteMap, recordedAudioStageFinge
 
 const readFileAsync = promisify(readFile)
 
-/**
- * Spawn a long-running CLI and stream its stderr to the parent's console as
- * lines arrive (so the user sees progress live) while collecting stdout into
- * a buffer for the caller. Used for the VibeVoice/local-asr backends, where
- * the Python CLI logs model load, chunk progress, and generation status to
- * stderr over minutes — execFileBuffered would hide all of that until exit.
- *
- * The optional onStderrLine callback lets callers translate recognised log
- * lines into progress events (e.g. "Chunk 2/3" -> setProgress).
- */
-function spawnStreaming(
-  command: string,
-  args: string[],
-  options: {
-    cwd?: string
-    env?: NodeJS.ProcessEnv
-    maxStdoutBytes?: number
-    logPrefix?: string
-    onStderrLine?: (line: string) => void
-    shouldContinue?: () => boolean
-    timeoutMs?: number
-  } = {}
-): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    try {
-      if (options.shouldContinue && !options.shouldContinue()) {
-        reject(new TranscriptionCancelledError())
-        return
-      }
-    } catch { reject(new TranscriptionCancelledError()); return }
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      env: options.env,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    let stopReason: Error | null = null
-    const stop = (reason: Error) => {
-      if (stopReason) return
-      stopReason = reason
-      // The supervised runner's Job Object terminates descendants with it.
-      child.kill()
-    }
-    const deadline = setTimeout(() => stop(new Error('Local model timeout; automatic retry disabled')),
-      options.timeoutMs ?? 60 * 60 * 1000)
-    const cancellation = setInterval(() => {
-      try {
-        if (options.shouldContinue && !options.shouldContinue()) stop(new TranscriptionCancelledError())
-        else if (freemem() < localMemoryReserveBytes()) stop(new Error('Local memory budget exhausted; automatic retry disabled'))
-      } catch { stop(new TranscriptionCancelledError()) }
-    }, 500)
-    const cleanup = () => { clearTimeout(deadline); clearInterval(cancellation) }
-
-    const prefix = options.logPrefix ?? `[${command}]`
-    const cap = options.maxStdoutBytes ?? 50 * 1024 * 1024
-
-    const stdoutChunks: Buffer[] = []
-    let stdoutBytes = 0
-    let stderrBuf = ''
-    const stderrLines: string[] = []
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBytes += chunk.length
-      if (stdoutBytes <= cap) stdoutChunks.push(chunk)
-      else stop(new Error('Local model output exceeded its memory limit'))
-    })
-
-    child.stderr.setEncoding('utf-8')
-    child.stderr.on('data', (chunk: string) => {
-      stderrBuf += chunk
-      // Emit every complete line live so the user sees progress.
-      let nl: number
-      while ((nl = stderrBuf.indexOf('\n')) !== -1) {
-        const line = stderrBuf.slice(0, nl).replace(/\r$/, '')
-        stderrBuf = stderrBuf.slice(nl + 1)
-        if (line) {
-          console.log(`${prefix} ${line}`)
-          stderrLines.push(line)
-          if (stderrLines.length > 100) stderrLines.shift()
-          try { options.onStderrLine?.(line) } catch { /* ignore callback errors */ }
-        }
-      }
-      if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-8192)
-    })
-
-    child.on('error', (err) => { cleanup(); reject(new Error(`Failed to spawn ${command}: ${err.message}`)) })
-
-    child.on('close', (code) => {
-      cleanup()
-      if (stopReason) { reject(stopReason); return }
-      // Flush any trailing stderr without newline.
-      if (stderrBuf) {
-        console.log(`${prefix} ${stderrBuf}`)
-        stderrLines.push(stderrBuf)
-        stderrBuf = ''
-      }
-      const stdout = Buffer.concat(stdoutChunks).toString('utf-8')
-      const stderr = stderrLines.join('\n')
-      if (code !== 0) {
-        const tail = stderr.split('\n').slice(-30).join('\n')
-        reject(new Error(`${command} exited with code ${code}\n${tail}`))
-      } else {
-        resolve({ stdout, stderr })
-      }
-    })
-  })
-}
 import { getConfig } from './config'
 import { providerCheckpoints } from './provider-checkpoints'
 import { remoteDiarizationQuality, providerDiarizationOutcome, remoteTranscriptFields } from './remote-diarization-quality'
 import { inProcessingRunScope } from './processing-run-scope'
 import { checkpointStage, stageFingerprint, readStageCheckpoint } from './stage-checkpoints'
-import { inLocalComputeSlot, localMemoryReserveBytes } from './local-compute-slot'
 import { cancelLocalStageRestart, mayRestartLocalStage, restartLocalStageAfterExit } from './local-stage-restart'
 import { requestFingerprint, findTargetedReceipt, saveTargetedReceipt, admittedTargetedQueueIds } from './targeted-request-store'
 import { nameOwnerOnLiveRecording, type LiveOwnerDeps } from './live-channel-speakers'
@@ -170,6 +62,7 @@ import { liveNotePath } from './realtime-recorder'
 import { languageFor } from './transcription-language'
 import { resolveRemoteWorkerLanguage } from './remote-worker-language'
 import { isFeatureEnabled } from './feature-gate'
+import { isPrivateAgentRecording, markAgentRecordingPrivate, privateAgentEngineSteps, privateAgentTranscriptionRefusal } from './agent-transcription-privacy'
 import {
   addToQueue,
   getRecordingById,
@@ -250,8 +143,6 @@ import {
   reconcileProviderSpeakers,
   pinnedVoiceModel,
   runSpeakerLinkingPreflight,
-  supervisedRunnerPath,
-  localModelEnvironment,
   SpeakerLinkingUnavailableError,
   type SpeakerLinkingResult
 } from './speaker-linking'
@@ -302,14 +193,14 @@ export function setMainWindowForTranscription(win: BrowserWindow | null): void {
 // Resume the original pipeline, not whatever engine is now selected in
 // Settings. ASR recovery has already persisted its raw transcript; other
 // audio stages reuse the verified host result by their retained identity.
-function resumeRecoveredPipeline(recordingId: string, model: string, stage: string): void {
+function resumeRecoveredPipeline(recordingId: string, _model: string, stage: string): void {
   const previous = queryOne<{ provider: string }>(
     "SELECT provider FROM processing_runs WHERE recording_id = ? AND stage = 'pipeline' ORDER BY started_at DESC LIMIT 1",
     [recordingId])
   const provider = stage === 'transcription'
-    ? (model.startsWith('microsoft/VibeVoice') ? 'vibevoice' : 'local-asr')
+    ? 'remote-worker'
     : previous?.provider
-  if (!provider || !['gemini', 'local-asr', 'vibevoice', 'remote-worker', 'muse-voice', 'mai-transcribe-2'].includes(provider)) return
+  if (!isTranscriptionProvider(provider)) return
   if (addToQueue(recordingId, provider)) {
     updateRecordingTranscriptionStatus(recordingId, 'pending')
     void processQueue()
@@ -484,6 +375,7 @@ let engineWait: { until: number; reason: string; settings: string } | null = nul
 function engineWaitSettings(): string {
   const t = getConfig().transcription
   return JSON.stringify([t.provider, t.remoteAsrModel, t.engineChain, t.engineFallbackEnabled, t.modelHostUrl,
+    t.retiredAsrNotice?.vulkan?.replacementApproved,
     credentialFingerprint(t.modelHostToken), geminiKeyFingerprint()])
 }
 
@@ -945,16 +837,16 @@ let targetedRecordingIds = new Set<string>()
 /** Admit only named, eligible recordings without an existing transcript.
  * This lane never performs retry/stale bookkeeping or dequeues unrelated work.
  */
-export function submitTargetedTranscriptions(recordingIds: string[], provider?: string, requestId?: string): { jobs: Array<{ recordingId: string; queueItemId?: string; status: string }>; replayed?: boolean } {
+export function submitTargetedTranscriptions(recordingIds: string[], provider?: string, requestId?: string, options: { privateAgent?: boolean } = {}): { jobs: Array<{ recordingId: string; queueItemId?: string; status: string }>; replayed?: boolean } {
   if (!isFeatureEnabled('transcription')) throw new Error('Transcription feature is disabled')
   const ids = [...new Set(recordingIds)]
   if (!ids.length || ids.length > 10) throw new Error('Supply between 1 and 10 recording IDs')
   const configuredProvider = getConfig().transcription.provider || 'gemini'
   const selectedProvider = provider ?? configuredProvider
   if (!requestId || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) throw new Error('requestId (1..100 letters, digits, underscore or hyphen) required')
-  const fingerprint = requestFingerprint(ids, selectedProvider)
-  if (!['gemini', 'local-asr', 'vibevoice'].includes(selectedProvider)) throw new Error('Unsupported transcription provider')
-  if (selectedProvider === 'gemini' && !resolveGeminiApiKey()) throw new Error('Gemini API key not configured')
+  const fingerprint = requestFingerprint(ids, options.privateAgent ? 'agent-private' : provider ?? 'configured')
+  if (!isTranscriptionProvider(selectedProvider)) throw new Error('Unsupported transcription provider')
+  if (!options.privateAgent && selectedProvider === 'gemini' && !resolveGeminiApiKey()) throw new Error('Gemini API key not configured')
   // Validate the complete request before admitting any new row. API admission
   // cannot use the ownerRequested value-classification bypass from manual UI.
   for (const id of ids) {
@@ -979,7 +871,8 @@ export function submitTargetedTranscriptions(recordingIds: string[], provider?: 
     }
     const active = existing.find(item => item.recording_id === recordingId && ['pending', 'processing'].includes(item.status))
     if (active) {
-      if ((active.provider ?? configuredProvider) !== selectedProvider) throw new Error('Recording already queued with a different provider')
+      if (options.privateAgent && !isPrivateAgentRecording(recordingId)) throw new Error('Recording is already processing outside agent privacy rules')
+      if ((active.provider ?? undefined) !== provider) throw new Error('Recording already queued with a different provider')
       // A `processing` row with the processor idle is orphaned: the directed
       // run only picks pending rows, so answering 202 would transcribe nothing.
       if (active.status === 'processing' && !isProcessing && getActiveTranscriptions().length === 0) {
@@ -993,6 +886,10 @@ export function submitTargetedTranscriptions(recordingIds: string[], provider?: 
     saveTargetedReceipt(requestId, { fingerprint, jobs })
     return { jobs }
   }
+  if (options.privateAgent) {
+    const refusal = privateAgentTranscriptionRefusal(getConfig().transcription)
+    if (refusal) throw new Error(refusal)
+  }
   if (queuePaused) throw new Error('Transcription queue is paused')
   if (isProcessing || getActiveTranscriptions().length > 0) throw new Error('Transcription processor is busy; retry later')
   const processId = `targeted_${Date.now()}_${Math.random().toString(36).slice(2)}`
@@ -1001,7 +898,8 @@ export function submitTargetedTranscriptions(recordingIds: string[], provider?: 
     runInTransaction(() => {
       for (const job of jobs) {
         if (job.status !== 'new') continue
-        job.queueItemId = addToQueue(job.recordingId, selectedProvider)
+        if (options.privateAgent) markAgentRecordingPrivate(job.recordingId)
+        job.queueItemId = addToQueue(job.recordingId, provider)
         if (!job.queueItemId) throw new Error('Recording admission was refused')
         job.status = 'pending'
       }
@@ -1108,7 +1006,7 @@ async function processQueue(): Promise<void> {
 
     const config = getConfig()
     const provider = config.transcription.provider || 'gemini'
-    if (provider === 'gemini' && !resolveGeminiApiKey()) {
+    if (provider === 'gemini' && !resolveGeminiApiKey() && config.transcription.engineFallbackEnabled === false) {
       // Wait for a key instead of failing the queue: an owner's retranscription
       // request must survive a missing key (Operations says why it waits).
       if (!missingGeminiKeyWarned) {
@@ -1117,27 +1015,6 @@ async function processQueue(): Promise<void> {
       }
       emitQueueState()
       return
-    } else if (provider === 'local-asr' || provider === 'vibevoice') {
-      const asrPath = config.transcription.localAsrPath
-      const runnerPath = asrPath ? join(asrPath, 'mcp_runner.py') : ''
-      if (!asrPath || !existsSync(runnerPath)) {
-        const error = `Local ASR runner not found: ${runnerPath || 'not configured'}`
-        console.error(`[Transcription] Cannot process queue: ${error}`)
-
-        const pendingItems = getQueueItems('pending')
-        const processingItems = getQueueItems('processing')
-        for (const item of [...pendingItems, ...processingItems]) {
-          updateQueueItem(item.id, 'failed', error)
-          updateRecordingTranscriptionStatus(item.recording_id, 'error')
-          notifyRenderer('transcription:failed', {
-            queueItemId: item.id,
-            recordingId: item.recording_id,
-            error
-          })
-        }
-
-        return
-      }
     }
     // spec-014: Retry failed items with max attempts
     // B-TXN-001: Exponential backoff before retrying failed items
@@ -1146,7 +1023,7 @@ async function processQueue(): Promise<void> {
       'Recording not found',
       'Recording file not found',
       'Gemini API key not configured',
-      'Local ASR runner not found',
+      'The queued transcription uses a retired provider.',
       'timed out',
       'automatic retry disabled',
       'Interrupted:',
@@ -1167,8 +1044,7 @@ async function processQueue(): Promise<void> {
       'No speech detected',
       'AudioLoadError',
       'unsupported language',
-      'VibeVoice returned an empty transcript',
-      'requires the optional `vibevoice`',
+      'The queued transcription uses a retired provider.',
       'Provider response retained:',
       'Provider checkpoint',
       'Provider timestamps failed',
@@ -1523,7 +1399,7 @@ Only include detections with confidence >= 0.6.`
   }
 }
 
-interface LocalAsrSegment {
+interface RemoteAsrSegment {
   speaker?: string
   start?: number
   end?: number
@@ -1532,7 +1408,7 @@ interface LocalAsrSegment {
 
 interface RawTranscriptionResult {
   fullText: string
-  provider: 'gemini' | 'local-asr' | 'vibevoice' | 'muse-voice' | 'mai-transcribe-2'
+  provider: TranscriptionProvider | 'local-asr' | 'vibevoice'
   model: string
   language: string
   speakers?: string
@@ -1723,252 +1599,6 @@ async function transcribeWithGemini(
     language: languageFor('gemini', config.transcription.language),
     speakers: JSON.stringify(segments),
     providerTimeline
-  }
-}
-
-function pythonCommand(): string {
-  return process.platform === 'win32' ? 'python' : 'python3'
-}
-
-async function transcribeWithLocalAsr(
-  filePath: string,
-  metadataContext: string,
-  progressCallback?: (stage: string, progress: number) => void,
-  shouldContinue?: () => boolean
-): Promise<RawTranscriptionResult> {
-  const config = getConfig()
-  const asrPath = config.transcription.localAsrPath || process.env.ASR_MCP_PATH
-  if (!asrPath) {
-    throw new Error('Local ASR path not configured')
-  }
-
-  const runnerPath = join(asrPath, 'mcp_runner.py')
-  if (!existsSync(runnerPath)) {
-    throw new Error(`Local ASR runner not found: ${runnerPath}`)
-  }
-
-  const language = languageFor('local-asr', config.transcription.language)
-  const vocabularyPath = config.transcription.localAsrVocabularyFile
-    ? (isAbsolute(config.transcription.localAsrVocabularyFile)
-        ? config.transcription.localAsrVocabularyFile
-        : join(asrPath, config.transcription.localAsrVocabularyFile))
-    : ''
-
-  const args = [
-    runnerPath,
-    'asr_mcp.cli',
-    filePath,
-    '--language',
-    language,
-    '--format',
-    'json',
-    '--num-beams',
-    String(config.transcription.localAsrNumBeams || 5)
-  ]
-
-  if (config.transcription.localAsrDiarize !== false) {
-    args.push('--diarize')
-  }
-
-  if (vocabularyPath && existsSync(vocabularyPath)) {
-    args.push('--vocabulary', vocabularyPath)
-  }
-
-  progressCallback?.('local_asr_starting', 5)
-  const { stdout } = await inLocalComputeSlot(() => spawnStreaming(pythonCommand(), [supervisedRunnerPath(), ...args], {
-    shouldContinue,
-    cwd: asrPath,
-    env: {
-      ...process.env,
-      ...localModelEnvironment(config.transcription.speakerLinkingCpuPercent),
-      PYTHONUNBUFFERED: '1',
-      HIDOCK_ASR_BACKEND: 'cohere',
-      ASR_DEVICE: config.transcription.localComputeAccelerator === 'cpu' ? 'cpu' : 'auto',
-      HF_TOKEN: config.transcription.localAsrHfToken || process.env.HF_TOKEN || '',
-      ASR_VOCABULARY_FILE: vocabularyPath || process.env.ASR_VOCABULARY_FILE || '',
-      // Structured recording/calendar hints for ASR-MCP builds that support
-      // contextual decoding. Older runners safely ignore the environment key.
-      ASR_CONTEXT: metadataContext
-    },
-    logPrefix: '[Local ASR]',
-    onStderrLine: (line) => {
-      if (line.includes('Model loaded')) progressCallback?.('local_asr_model_loaded', 20)
-      else if (line.includes('Diarization:')) progressCallback?.('local_asr_diarized', 40)
-      else if (line.match(/Transcribed (\d+)\/(\d+)/)) {
-        const m = line.match(/Transcribed (\d+)\/(\d+)/)!
-        const pct = Math.min(85, Math.round(40 + (parseInt(m[1], 10) / parseInt(m[2], 10)) * 45))
-        progressCallback?.('local_asr_segments', pct)
-      } else if (line.includes('Pipeline complete')) progressCallback?.('local_asr_done', 95)
-    }
-  }), shouldContinue)
-
-  let parsed: {
-    text?: string
-    language?: string
-    segments?: LocalAsrSegment[]
-    error?: boolean
-    message?: string
-  }
-  try {
-    parsed = JSON.parse(stdout)
-  } catch (error) {
-    throw new Error(`Local ASR returned invalid JSON: ${error instanceof Error ? error.message : 'parse failed'}`, {
-      cause: error
-    })
-  }
-
-  if (parsed.error) {
-    throw new Error(parsed.message || 'Local ASR transcription failed')
-  }
-
-  const segments = Array.isArray(parsed.segments) ? parsed.segments : []
-  const fullText = segments.length > 0
-    ? segments
-        .filter((segment) => segment.text?.trim())
-        .map((segment) => {
-          const speaker = segment.speaker || 'Speaker'
-          return `${speaker}: ${segment.text.trim()}`
-        })
-        .join('\n')
-    : (parsed.text || '').trim()
-
-  if (!fullText) {
-    throw new NoSpeechDetectedError('Local ASR returned no intelligible speech')
-  }
-
-  return {
-    fullText,
-    provider: 'local-asr',
-    model: 'CohereLabs/cohere-transcribe-03-2026',
-    language: parsed.language || language,
-    speakers: segments.length > 0 ? JSON.stringify(segments) : undefined
-  }
-}
-
-async function transcribeWithVibeVoice(
-  filePath: string,
-  metadataContext: string,
-  progressCallback?: (stage: string, progress: number) => void,
-  shouldContinue?: () => boolean
-): Promise<RawTranscriptionResult> {
-  const config = getConfig()
-  const asrPath = config.transcription.localAsrPath || process.env.ASR_MCP_PATH
-  if (!asrPath) {
-    throw new Error('Local ASR path not configured')
-  }
-
-  const runnerPath = join(asrPath, 'mcp_runner.py')
-  if (!existsSync(runnerPath)) {
-    throw new Error(`Local ASR runner not found: ${runnerPath}`)
-  }
-
-  // VibeVoice auto-detects language and code-switches; "auto" unless overridden.
-  const language = languageFor('vibevoice', config.transcription.language)
-  const vocabularyPath = config.transcription.localAsrVocabularyFile
-    ? (isAbsolute(config.transcription.localAsrVocabularyFile)
-        ? config.transcription.localAsrVocabularyFile
-        : join(asrPath, config.transcription.localAsrVocabularyFile))
-    : ''
-
-  const args = [
-    runnerPath,
-    'asr_mcp.cli',
-    filePath,
-    '--backend',
-    'vibevoice',
-    '--language',
-    language,
-    '--format',
-    'json'
-  ]
-
-  if (vocabularyPath && existsSync(vocabularyPath)) {
-    args.push('--vocabulary', vocabularyPath)
-  }
-
-  progressCallback?.('vibevoice_starting', 5)
-  const { stdout } = await inLocalComputeSlot(() => spawnStreaming(pythonCommand(), [supervisedRunnerPath(), ...args], {
-    shouldContinue,
-    cwd: asrPath,
-    env: {
-      ...process.env,
-      ...localModelEnvironment(config.transcription.speakerLinkingCpuPercent),
-      // Force the child Python (and the Python subprocess mcp_runner.py
-      // spawns under .venv) to flush stdout/stderr immediately so the
-      // per-token streamer heartbeat actually reaches us.
-      PYTHONUNBUFFERED: '1',
-      ASR_BACKEND: 'vibevoice',
-      HF_TOKEN: config.transcription.localAsrHfToken || process.env.HF_TOKEN || '',
-      ASR_VOCABULARY_FILE: vocabularyPath || process.env.ASR_VOCABULARY_FILE || '',
-      ASR_CONTEXT: metadataContext,
-      VIBEVOICE_MODEL_ID: config.transcription.vibevoiceModelId || process.env.VIBEVOICE_MODEL_ID || 'microsoft/VibeVoice-ASR',
-      ASR_DEVICE: config.transcription.localComputeAccelerator === 'cpu' ? 'cpu' : 'auto',
-      VIBEVOICE_ATTN: config.transcription.vibevoiceAttn || process.env.VIBEVOICE_ATTN || 'sdpa'
-    },
-    logPrefix: '[VibeVoice]',
-    onStderrLine: (line) => {
-      // Map known log lines from vibevoice_model.py to UI progress events.
-      if (line.includes('VibeVoice loaded')) {
-        progressCallback?.('vibevoice_model_loaded', 15)
-      } else if (line.includes('Long-form:')) {
-        progressCallback?.('vibevoice_chunking', 18)
-      } else {
-        const chunkMatch = line.match(/Chunk (\d+)\/(\d+):/)
-        if (chunkMatch) {
-          const i = parseInt(chunkMatch[1], 10)
-          const n = parseInt(chunkMatch[2], 10)
-          // 20% .. 80% allocated to chunks
-          const pct = Math.min(80, Math.round(20 + ((i - 1) / n) * 60))
-          progressCallback?.(`vibevoice_chunk_${i}_of_${n}`, pct)
-        } else if (line.includes('VibeVoice generated')) {
-          progressCallback?.('vibevoice_parsing', 85)
-        } else if (line.includes('VibeVoice complete')) {
-          progressCallback?.('vibevoice_done', 95)
-        }
-      }
-    }
-  }), shouldContinue)
-
-  let parsed: {
-    text?: string
-    language?: string
-    segments?: LocalAsrSegment[]
-    error?: boolean
-    message?: string
-  }
-  try {
-    parsed = JSON.parse(stdout)
-  } catch (error) {
-    throw new Error(`VibeVoice returned invalid JSON: ${error instanceof Error ? error.message : 'parse failed'}`, {
-      cause: error
-    })
-  }
-
-  if (parsed.error) {
-    throw new Error(parsed.message || 'VibeVoice transcription failed')
-  }
-
-  const segments = Array.isArray(parsed.segments) ? parsed.segments : []
-  const fullText = segments.length > 0
-    ? segments
-        .filter((segment) => segment.text?.trim())
-        .map((segment) => {
-          const speaker = segment.speaker || 'Speaker'
-          return `${speaker}: ${segment.text.trim()}`
-        })
-        .join('\n')
-    : (parsed.text || '').trim()
-
-  if (!fullText) {
-    throw new NoSpeechDetectedError('VibeVoice returned no intelligible speech')
-  }
-
-  return {
-    fullText,
-    provider: 'vibevoice',
-    model: 'microsoft/VibeVoice-ASR',
-    language: parsed.language || language,
-    speakers: segments.length > 0 ? JSON.stringify(segments) : undefined
   }
 }
 
@@ -2539,7 +2169,7 @@ export async function reanalyzeFailedTranscripts(
       // in the SAME synchronous step immediately before the provider call (the
       // post-await check at line ~1536 gates only the PERSIST, which cannot
       // un-send). Fail-closed isRecordingEligible ⇒ skip the provider call.
-      if (!isRecordingEligible(row.recording_id)) {
+      if (!isRecordingEligible(row.recording_id) || isPrivateAgentRecording(row.recording_id)) {
         console.log(`[Reanalyze] Recording ${row.recording_id} excluded before provider call — skipped`)
         continue
       }
@@ -3025,8 +2655,17 @@ async function transcribeThroughEngineChain(
   queueItemId: string | null
 ): Promise<TranscribeOutcome> {
   const config = getConfig().transcription
+  if (isRetiredTranscriptionProvider(explicitProvider)) {
+    throw new Error('The queued transcription uses a retired provider. Cancel this job and transcribe again with a provider selected in Settings.')
+  }
   const settings = chainForRequest(chainSettingsFromConfig(config), explicitProvider)
   const canonicalId = getRecordingById(recordingId)?.id ?? resolveRecordingId(recordingId)?.id ?? recordingId
+  if (isPrivateAgentRecording(canonicalId)) {
+    const refusal = privateAgentTranscriptionRefusal(config)
+    if (refusal) throw new Error(refusal)
+    settings.chain = privateAgentEngineSteps(settings.chain)
+    if (!settings.chain.length) throw new Error('Add the paired Remote Worker to the HiDock transcription chain before retrying.')
+  }
   const filename = getRecordingById(canonicalId)?.filename ?? canonicalId
   const ids = idsFor(canonicalId)
   // A recording that stops being eligible between attempts (marked personal,
@@ -3047,6 +2686,10 @@ async function transcribeThroughEngineChain(
           ? transcribeRecording(recordingId, progressCallback, undefined, ownerRequested)
           : transcribeRecording(recordingId, progressCallback, undefined, ownerRequested, step),
       unavailableReason: async (step) => {
+        const vulkan = config.retiredAsrNotice?.vulkan
+        if (!explicitProvider && vulkan && !vulkan.replacementApproved) {
+          return 'The saved Vulkan engine is unavailable in this build. Approve a replacement in Settings > Transcription to resume.'
+        }
         const label = engineLabel(step)
         return (runsOnGeminiKey(label) ? credentialRefusals.reason(label, geminiKeyFingerprint()) : null) ??
           engineUnavailableReason(step, engineAvailabilityDeps)
@@ -3078,7 +2721,6 @@ const engineAvailabilityDeps = {
   hasGeminiKey: () => !!resolveGeminiApiKey(),
   modelHost: () => ({ url: getConfig().transcription.modelHostUrl, token: getConfig().transcription.modelHostToken }),
   checkHost: (host: { url: string; token: string }) => checkModelHost(host),
-  localAsrPath: () => getConfig().transcription.localAsrPath || process.env.ASR_MCP_PATH,
 }
 
 /** The saved chain with whether each engine could run now (Settings > Transcription). */
@@ -3302,6 +2944,13 @@ Meeting ${i + 1}: "${m.subject}"
   const normalizedMonoPath = preparedLegacy?.tracks.length === 1 ? preparedLegacy.tracks[0].path : recording.file_path
   const stepRoute = routeOverride ? engineRouteInput(routeOverride) : null
   const cachedTranscript = readStageCheckpoint<RawTranscriptionResult>(recordingId, 'transcription', fingerprint)
+  const privateAgent = isPrivateAgentRecording(recordingId)
+  if (privateAgent) {
+    const refusal = privateAgentTranscriptionRefusal(config.transcription)
+    if (refusal) throw new Error(refusal)
+    const provider = cachedTranscript?.provider ?? stepRoute?.provider ?? providerOverride ?? config.transcription.provider
+    if (provider !== 'remote-worker') throw new Error('This recording requires the paired HiDock Model Host.')
+  }
   const completedJobReceipt = cachedTranscript?.remoteQuality?.completionReceipt as
     { kind?: string; hostJobId?: string; localRecordingId?: string } | undefined
   if (completedJobReceipt?.kind === 'completed-remote-job-import-v1' &&
@@ -3316,14 +2965,10 @@ Meeting ${i + 1}: "${m.subject}"
     execution: cachedTranscript.remoteQuality ? 'remote' as const : ['gemini', 'muse-voice', 'mai-transcribe-2'].includes(cachedTranscript.provider) ? 'cloud' as const : 'local' as const
   } : await resolveAudioRoute({
     provider: stepRoute?.provider ?? (providerOverride || config.transcription.provider || 'gemini'),
-    location: stepRoute ? stepRoute.location : config.transcription.transcriptionExecution, language: config.transcription.language,
+    language: config.transcription.language,
     geminiModel: config.transcription.geminiModel || CURRENT_GEMINI_TRANSCRIPTION_MODEL,
-    vibevoiceModel: config.transcription.vibevoiceModelId,
     remoteAsrModel: stepRoute?.remoteAsrModel ?? config.transcription.remoteAsrModel,
-    base: config.transcription.modelHostUrl, token: config.transcription.modelHostToken,
-    // The chain does its own fallback, engine by engine, and records it.
-    localFallback: stepRoute ? false : config.transcription.modelHostLocalFallback,
-    hasRemoteIdentity: config.transcription.transcriptionExecution === 'auto' ? hasRemoteJobIdentity(recordingId) : false
+    base: config.transcription.modelHostUrl, token: config.transcription.modelHostToken
   })
   const transcriptionProvider = route.provider
   const transcriptionModel = route.model
@@ -3511,19 +3156,16 @@ Do not create speaker turns outside these intervals except for up to 1.5 seconds
   // Provider-managed diarization is a compatibility fallback only when the
   // independent acoustic stage is unavailable. A successful local run remains
   // the authoritative diarization provenance for the transcript.
-  const diarizationTool = transcriptionProvider === 'local-asr'
-    ? (config.transcription.localAsrDiarize === false ? 'disabled' : 'pyannote')
-    : transcriptionProvider
   const diarizationRun = createProcessingRun({
     recordingId, stage: 'diarization', provider: transcriptionProvider,
-    tool: diarizationTool, model: transcriptionModel, execution: 'provider-managed',
+    tool: transcriptionProvider, model: transcriptionModel, execution: 'provider-managed',
     parentRunIds: [vadRun.id]
   })
   let transcriptionRun = createProcessingRun({
     recordingId,
     stage: 'transcription',
     provider: transcriptionProvider,
-    tool: transcriptionProvider === 'local-asr' ? 'asr-mcp' : transcriptionProvider,
+    tool: transcriptionProvider,
     model: transcriptionModel,
     execution: execution === 'remote' ? 'provider-managed' : execution,
     parentRunIds: [vadRun.id, diarizationRun.id]
@@ -3540,10 +3182,6 @@ Do not create speaker turns outside these intervals except for up to 1.5 seconds
           shouldContinueAudio)
       : transcriptionProvider === 'muse-voice' || transcriptionProvider === 'mai-transcribe-2'
       ? await transcribeWithCloudFile(recordingId, fingerprint, path, transcriptionProvider, shouldContinueAudio)
-      : transcriptionProvider === 'vibevoice'
-      ? await transcribeWithVibeVoice(path, meetingContext, progressCallback, shouldContinueAudio)
-      : transcriptionProvider === 'local-asr'
-        ? await transcribeWithLocalAsr(path, meetingContext, progressCallback, shouldContinueAudio)
         : await transcriptionUsage.run(() => transcribeWithGemini(path, meetingContext, progressCallback,
             shouldContinueAudio, audioLayout.durationSeconds, recordingId, speech, activeAbortControllers.get(recordingId)?.signal))
   // The VAD of one source channel, from this run or its checkpoint: the engine
@@ -3600,8 +3238,7 @@ Do not create speaker turns outside these intervals except for up to 1.5 seconds
       audioPreflight.nonSilentSeconds >= MIN_COMPLETENESS_SPEECH_SECONDS &&
       (await audioProfileForTranscription(recording).catch(() => null))?.category === 'speech'
     if (independentSpeech) {
-      rawTranscript = { fullText: '', speakers: '[]', provider: transcriptionProvider === 'local-asr' ? 'local-asr'
-        : transcriptionProvider === 'vibevoice' ? 'vibevoice' : 'gemini', model: transcriptionModel, language: 'unknown' }
+      rawTranscript = { fullText: '', speakers: '[]', provider: transcriptionProvider, model: transcriptionModel, language: 'unknown' }
     } else if (e instanceof NoSpeechDetectedError) {
       failProcessingRun(transcriptionRun.id, e.message, true, runUsageFields(transcriptionUsage.total()))
       if (!speakerLinking.available) failProcessingRun(diarizationRun.id, e.message, true)
@@ -3807,6 +3444,15 @@ Do not create speaker turns outside these intervals except for up to 1.5 seconds
   savedTranscripts.add(recordingId)
   // Persisting may make the recording ineligible through its integrity verdict.
   if (!stillWanted(recordingId, ownerRequested)) return { status: 'cancelled' }
+  if (privateAgent) {
+    // The ordinary acoustic safety and ASR stages have completed. Optional
+    // analysis, identity, wiki and RAG stages can disclose transcript content.
+    syncTrustVerdicts(recordingId, { announce: false })
+    updateRecordingTranscriptionStatus(recordingId, 'complete')
+    updateRecordingStatus(recordingId, 'complete')
+    progressCallback?.('complete', 100)
+    return { status: 'completed', producedBy: `transcript by ${rawTranscript.provider}` }
+  }
   const hasGeminiAnalysis = !!resolveGeminiApiKey() && !transcriptUntrusted
   const analysisProvider = hasGeminiAnalysis ? 'gemini' : 'hidock-next'
   const analysisModel = hasGeminiAnalysis ? (config.chat?.geminiModel || CURRENT_GEMINI_CHAT_MODEL) : null
@@ -4587,12 +4233,18 @@ async function transcribeWithRemoteWorker(recordingId: string, path: string,
   provider: RawTranscriptionResult['provider'], model: string, shouldContinue: () => boolean,
   channelMap?: RemoteAudioChannelMap, activeChannels?: Array<0 | 1>): Promise<RawTranscriptionResult> {
   const config = getConfig().transcription
+  const privateAgent = isPrivateAgentRecording(recordingId)
+  if (privateAgent) {
+    const refusal = privateAgentTranscriptionRefusal(config)
+    if (refusal) throw new Error(refusal)
+  }
   const requestedLanguage = config.language?.trim() || 'auto'
   const result = await runRemoteWorkerJob({ recordingId, path, base: config.modelHostUrl || '', token: config.modelHostToken || '',
     model, stage: 'transcription', language: requestedLanguage,
     timeoutMs: 3600000, shouldContinue, store: remoteJobCheckpoints(recordingId),
+    ...(privateAgent ? { redactWorkerErrors: true } : {}),
     ...(channelMap ? { channelMode: 'separate', channelMap, activeChannels } : {})
-  }) as { text: string; segments: LocalAsrSegment[]; language?: string; [key: string]: unknown }
+  }) as { text: string; segments: RemoteAsrSegment[]; language?: string; [key: string]: unknown }
   const language = resolveRemoteWorkerLanguage(result.language, requestedLanguage)
   if (!result.text.trim()) throw new NoSpeechDetectedError('Remote worker returned no intelligible speech')
   let audioChannels: Record<string, unknown> | undefined

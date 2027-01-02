@@ -29,11 +29,8 @@ export function transcriptionReady(t: NonNullable<OverviewConfig>['transcription
   if (provider === 'gemini') return !!t.geminiApiKey?.trim()
   if (provider === 'muse-voice') return !!t.museVoiceApiKey?.trim()
   if (provider === 'mai-transcribe-2') return !!t.maiTranscribeApiKey?.trim() && !!t.maiTranscribeEndpoint?.trim()
-  // Saved pairing is not a live capability check. Keep remote readiness unconfirmed here.
-  if (provider === 'remote-worker' || t.transcriptionExecution === 'remote' || t.transcriptionExecution === 'auto') return false
-  if (!t.localAsrPath?.trim()) return false
-  if (provider === 'local-asr' && t.localAsrDiarize !== false && !t.localAsrHfToken?.trim()) return false
-  return true
+  // A saved pairing still needs a live capability check.
+  return false
 }
 
 /** Jev is on only when its switch and at least one job are on, and a key is saved. */
@@ -82,7 +79,7 @@ export function OverviewSection({
   }, [])
 
   const provider = config?.transcription.provider || 'gemini'
-  const providerLabel = provider === 'gemini' ? 'Gemini' : provider === 'vibevoice' ? 'VibeVoice' : provider === 'remote-worker' ? 'Remote worker' : 'Cohere ASR'
+  const providerLabel = { gemini: 'Gemini', 'muse-voice': 'Muse Voice', 'mai-transcribe-2': 'MAI Transcribe 2', 'remote-worker': 'Remote worker' }[provider]
   const providerReady = transcriptionReady(config?.transcription)
   const jev = jevStatus(config)
   const connected = connectors?.filter((c) => c.state === 'connected') ?? []

@@ -134,3 +134,72 @@ describe('what the window receives', () => {
     expect(withoutSavedSecrets({ geminiApiKey: SAVED_SECRET, provider: 'local-asr' })).toEqual({ provider: 'local-asr' })
   })
 })
+
+describe('retired transcription providers', () => {
+  it.each([
+    ['local-asr', 'CohereLabs/cohere-transcribe-03-2026'],
+    ['vibevoice', 'microsoft/VibeVoice-ASR']
+  ])('migrates %s to the same model on a previously configured remote worker', async (provider, remoteAsrModel) => {
+    onDisk = JSON.stringify({
+      autoTranscribeRestored2026_07: true,
+      transcription: { provider, transcriptionExecution: 'auto', localAsrPath: '/fixture', localAsrHfToken: 'hf_fixture',
+        autoTranscribe: true, localAsrDiarize: false, resourcePolicyVersion: 1,
+        engineChain: ['configured', 'local:microsoft/VibeVoice-ASR', 'remote:moondream/parakeet-ultra'],
+        localAsrVulkan: { model: 'fixture-vulkan-model' } }
+    })
+    await initializeConfig()
+    expect(getConfig().transcription).toMatchObject({
+      provider: 'remote-worker', remoteAsrModel, autoTranscribe: true, localAsrHfToken: 'hf_fixture',
+      localAsrDiarize: false, localAsrVulkan: { model: 'fixture-vulkan-model' },
+      engineChain: ['configured', 'remote:moondream/parakeet-ultra'],
+      retiredAsrNotice: { provider, removedLocalFallbacks: 1, pausedAutomatic: false }
+    })
+    expect(getConfig().transcription).not.toHaveProperty('localAsrPath')
+    onDisk = written.at(-1)!
+    written.length = 0
+    await initializeConfig()
+    expect(written).toHaveLength(0)
+  })
+
+  it('pauses new automatic submissions for a profile that previously chose local execution', async () => {
+    onDisk = JSON.stringify({ transcription: {
+      provider: 'local-asr', transcriptionExecution: 'local', autoTranscribe: true,
+      engineChain: ['local:CohereLabs/cohere-transcribe-03-2026']
+    } })
+    await initializeConfig()
+    expect(getConfig().transcription).toMatchObject({
+      provider: 'remote-worker', autoTranscribe: false, engineChain: ['configured'],
+      retiredAsrNotice: { provider: 'local-asr', removedLocalFallbacks: 1, pausedAutomatic: true }
+    })
+  })
+})
+
+it('retains a Vulkan profile and the order of independent local CPU and Vulkan slots', async () => {
+  const localAsrVulkan = {
+    executable: 'G:/fixture/parakeet-vulkan.exe',
+    modelPath: 'G:/fixture/parakeet/model.onnx',
+    deviceIndex: 0,
+    model: 'nvidia/parakeet-tdt-0.6b-v3'
+  }
+  const independentChain = ['local:nvidia/parakeet-tdt-0.6b-v3', 'local:cpu', 'local:openai/whisper-large-v3', 'local:future-model']
+  onDisk = JSON.stringify({
+    autoTranscribeRestored2026_07: true,
+    transcription: {
+      provider: 'local-asr', transcriptionExecution: 'auto', autoTranscribe: true, localAsrVulkan,
+      engineChain: ['configured', 'local:CohereLabs/cohere-transcribe-03-2026', ...independentChain]
+    }
+  })
+  await initializeConfig()
+  const notice = getConfig().transcription.retiredAsrNotice!
+  expect(notice).toMatchObject({
+    provider: 'local-asr', pausedAutomatic: true, removedLocalFallbacks: 1,
+    vulkan: { model: localAsrVulkan.model, previousExecution: 'auto' }
+  })
+  expect(notice.vulkan?.replacementApproved).toBeUndefined()
+  await saveConfig({ transcription: { retiredAsrNotice: { ...notice, dismissed: true } } } as never)
+  expect(JSON.parse(written.at(-1)!).transcription).toMatchObject({
+    provider: 'remote-worker', autoTranscribe: false, localAsrVulkan,
+    engineChain: ['configured', ...independentChain],
+    retiredAsrNotice: { dismissed: true, vulkan: { model: localAsrVulkan.model, previousExecution: 'auto' } }
+  })
+})

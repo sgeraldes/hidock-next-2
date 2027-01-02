@@ -48,6 +48,8 @@ export async function runRemoteWorkerJob(input: {
   path: string; base: string; token: string; model: string; timeoutMs: number;
   stage?: 'diarization' | 'vad' | 'transcription' | 'alignment'; language?: string; recordingId?: string;
   channelMode?: 'separate'; channelMap?: RemoteAudioChannelMap; activeChannels?: Array<0 | 1>;
+  /** Provider diagnostic bodies may contain material from private audio. */
+  redactWorkerErrors?: boolean;
   shouldContinue?: () => boolean; store: RemoteJobStore; fetchFn?: typeof fetch;
   /**
    * The host runs one job at a time and refuses an upload with 429 while another runs,
@@ -118,7 +120,12 @@ export async function runRemoteWorkerJob(input: {
     const response = await modelHostFetch(base + path, { ...init, redirect: 'error', headers: { ...headers, ...init.headers },
       signal: init.signal || AbortSignal.timeout(10000) }, fetchFn)
     if (!response.ok) throw new Error(`Remote worker HTTP ${response.status}; retained job identity for resume`)
-    return response.json()
+    if (!input.redactWorkerErrors) return response.json()
+    try {
+      return await response.json()
+    } catch {
+      throw new Error('Remote worker returned an invalid response; retained job identity for resume')
+    }
   }
   const capability = await request('/v1/capabilities')
   if (capability.protocolVersion !== 1 || !capability.stages?.includes(stage) ||
@@ -206,7 +213,7 @@ export async function runRemoteWorkerJob(input: {
       return verified
     }
     if (['failed', 'cancelled', 'interrupted', 'cleanup-failed', 'awaiting-upload'].includes(job.status)) {
-      const detail = typeof job.error === 'string' ? job.error.trim().slice(-2000) : ''
+      const detail = !input.redactWorkerErrors && typeof job.error === 'string' ? job.error.trim().slice(-2000) : ''
       throw new Error(`Remote worker ${job.status}${detail ? `: ${detail}` : ''}; automatic retry disabled`)
     }
     if (Date.now() >= deadline) throw new Error('Remote worker timeout; retained job identity for resume')

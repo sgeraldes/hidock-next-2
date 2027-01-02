@@ -11,7 +11,7 @@ const defaults = {
   embeddings: { chunkSize: 500, chunkOverlap: 50 },
   chat: { geminiModel: 'gemini-3.8-flash' },
   transcription: {
-    vibevoiceModelId: 'microsoft/VibeVoice-ASR', vibevoiceDevice: 'cuda:0', valueClassificationMinConfidence: 0.6,
+    valueClassificationMinConfidence: 0.6,
     speakerLinkingMatchThreshold: 0.72, speakerLinkingMatchMargin: 0.08, speakerLinkingMinSpeechSeconds: 4,
     speakerLinkingTimeoutSeconds: 600, speakerLinkingPythonPath: 'py', speakerLinkingWorkerPath: ''
   }

@@ -15,8 +15,7 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Wand2,
-  AudioLines
+  Wand2
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -72,7 +71,6 @@ interface SourceCardProps {
   onDelete: () => void
   onMarkPersonal?: () => void
   onTranscribe?: () => void
-  onReprocessVibeVoice?: () => void
   onAskAssistant: () => void
   onGenerateOutput: () => void
   onNavigateToMeeting: (meetingId: string) => void
@@ -149,7 +147,6 @@ export const SourceCard = memo(function SourceCard({
   onDelete,
   onMarkPersonal,
   onTranscribe,
-  onReprocessVibeVoice,
   onAskAssistant,
   onGenerateOutput,
   onNavigateToMeeting
@@ -243,15 +240,6 @@ export const SourceCard = memo(function SourceCard({
                 <FileText className="h-4 w-4" aria-hidden="true" />
                 Generate output
               </DropdownMenuItem>
-              {canPlay && onReprocessVibeVoice && (
-                <DropdownMenuItem
-                  onClick={(e) => { e.stopPropagation(); onReprocessVibeVoice() }}
-                  disabled={transcribing}
-                >
-                  <AudioLines className="h-4 w-4" aria-hidden="true" />
-                  Re-transcribe (VibeVoice)
-                </DropdownMenuItem>
-              )}
               {onMarkPersonal && !deviceOnly && (
                 <>
                   <DropdownMenuSeparator />

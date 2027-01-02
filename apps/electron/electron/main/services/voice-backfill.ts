@@ -177,6 +177,7 @@ export function pickNextRecordingForVoice(): NextVoiceRecording | null {
          FROM recordings r
          JOIN transcripts t ON t.recording_id = r.id
         WHERE r.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM agent_transcription_privacy a WHERE a.recording_id = r.id)
           AND r.file_path IS NOT NULL AND r.file_path != ''
           AND NOT EXISTS (SELECT 1 FROM recording_voice_clusters rvc WHERE rvc.recording_id = r.id)
           AND NOT EXISTS (SELECT 1 FROM voice_backfill_state s WHERE s.recording_id = r.id)
@@ -320,7 +321,8 @@ function countLibrary(): Counts {
        FROM recordings r
        JOIN transcripts t ON t.recording_id = r.id
        LEFT JOIN voice_backfill_state s ON s.recording_id = r.id
-      WHERE r.deleted_at IS NULL`
+      WHERE r.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM agent_transcription_privacy a WHERE a.recording_id = r.id)`
   )
   const { eligible } = filterEligibleRecordingIds(rows.map((row) => row.id))
   const counts: Counts = { total: 0, done: 0, skipped: 0, failed: 0, remaining: 0, remainingAudioSeconds: 0, noAudio: 0 }

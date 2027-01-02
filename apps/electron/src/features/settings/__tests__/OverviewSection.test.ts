@@ -1,32 +1,18 @@
+import { SAVED_SECRET } from '../../../shared/secret-fields'
 import { describe, it, expect } from 'vitest'
 import { jevStatus, transcriptionReady } from '../OverviewSection'
 
-const base = {
-  provider: 'local-asr',
-  geminiApiKey: '',
-  localAsrPath: 'C:/asr/run.py',
-  localAsrDiarize: true,
-  localAsrHfToken: '',
-  jevApiKey: 'saved' // pragma: allowlist secret
-}
-
 describe('Overview transcription tile', () => {
-  it('is not ready for Local ASR with speaker labels on and no Hugging Face token', () => {
-    expect(transcriptionReady(base as never)).toBe(false)
-    expect(transcriptionReady({ ...base, localAsrHfToken: 'saved' } as never)).toBe(true)
-    expect(transcriptionReady({ ...base, localAsrDiarize: false } as never)).toBe(true)
-  })
-
-  it('needs a key for Gemini and a path for the local providers', () => {
-    expect(transcriptionReady({ ...base, provider: 'gemini' } as never)).toBe(false)
-    expect(transcriptionReady({ ...base, provider: 'gemini', geminiApiKey: 'k' } as never)).toBe(true)
-    expect(transcriptionReady({ ...base, provider: 'vibevoice', localAsrPath: '' } as never)).toBe(false)
+  it('requires a Gemini key and keeps a saved worker pairing unconfirmed', () => {
+    expect(transcriptionReady({ provider: 'gemini', geminiApiKey: '' } as never)).toBe(false)
+    expect(transcriptionReady({ provider: 'gemini', geminiApiKey: SAVED_SECRET } as never)).toBe(true)
+    expect(transcriptionReady({ provider: 'remote-worker', modelHostUrl: 'http://localhost:8766', modelHostToken: SAVED_SECRET } as never)).toBe(false)
   })
 })
 
 describe('Overview Jev tile', () => {
   const withDecisions = (decisions: object, key = 'saved') =>
-    ({ transcription: { ...base, jevApiKey: key }, decisions }) as never
+    ({ transcription: { jevApiKey: key }, decisions }) as never
 
   it('says Off when Jev is switched off, even with a key saved', () => {
     expect(jevStatus(withDecisions({ jevEnabled: false, jevValue: true, jevMeetingMatch: true })).value).toBe('Off')

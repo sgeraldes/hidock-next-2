@@ -15,8 +15,8 @@ import {
 
 const gemini: EngineStep = { provider: 'gemini' }
 const parakeet: EngineStep = { provider: 'remote', model: 'nvidia/parakeet-tdt-0.6b-v3' }
-const local: EngineStep = { provider: 'local', model: 'nvidia/parakeet-tdt-0.6b-v3' }
-const settings = (over: Partial<ChainSettings> = {}): ChainSettings => ({ ...DEFAULT_CHAIN_SETTINGS, chain: [gemini, parakeet, local], ...over })
+const qwen: EngineStep = { provider: 'remote', model: 'Qwen/Qwen3-ASR-1.7B' }
+const settings = (over: Partial<ChainSettings> = {}): ChainSettings => ({ ...DEFAULT_CHAIN_SETTINGS, chain: [gemini, parakeet, qwen], ...over })
 
 function deps(script: Record<string, Array<'ok' | string>>, unavailable: Record<string, string> = {}) {
   const calls: string[] = []
@@ -62,12 +62,12 @@ describe('runEngineChain', () => {
   })
 
   it('skips an engine that is not available right now and says why (Rec09, 15-oct)', async () => {
-    const t = deps({ gemini: ['Gemini API key not configured'], 'local:nvidia/parakeet-tdt-0.6b-v3': ['ok'] },
+    const t = deps({ gemini: ['Gemini API key not configured'], 'remote:Qwen/Qwen3-ASR-1.7B': ['ok'] },
       { 'remote:nvidia/parakeet-tdt-0.6b-v3': 'The worker has not advertised the selected ASR engine' })
     const out = await runEngineChain(settings(), t.d)
-    expect(out.engine).toEqual(local)
+    expect(out.engine).toEqual(qwen)
     expect(out.attempts.map((a) => `${a.engine}:${a.outcome}`)).toEqual([
-      'gemini:failed', 'remote:nvidia/parakeet-tdt-0.6b-v3:skipped-unavailable', 'local:nvidia/parakeet-tdt-0.6b-v3:succeeded',
+      'gemini:failed', 'remote:nvidia/parakeet-tdt-0.6b-v3:skipped-unavailable', 'remote:Qwen/Qwen3-ASR-1.7B:succeeded',
     ])
     expect(t.record).toHaveBeenCalledTimes(3)
   })
@@ -87,10 +87,10 @@ describe('runEngineChain', () => {
   })
 
   it('when every engine fails, the error lists each attempt', async () => {
-    const t = deps({ gemini: ['Gemini API key not configured'], 'remote:nvidia/parakeet-tdt-0.6b-v3': ['VibeVoice returned an empty transcript'], 'local:nvidia/parakeet-tdt-0.6b-v3': ['AudioLoadError'] })
+    const t = deps({ gemini: ['Gemini API key not configured'], 'remote:nvidia/parakeet-tdt-0.6b-v3': ['VibeVoice returned an empty transcript'], 'remote:Qwen/Qwen3-ASR-1.7B': ['AudioLoadError'] })
     const error = await runEngineChain(settings(), t.d).catch((e) => e)
     expect(error).toBeInstanceOf(EngineChainExhaustedError)
-    expect(error.message).toMatch(/gemini #1 failed \(credentials\); remote:nvidia\/parakeet-tdt-0.6b-v3 #1 failed \(input\); local:nvidia\/parakeet-tdt-0.6b-v3 #1 failed \(input\)/)
+    expect(error.message).toMatch(/gemini #1 failed \(credentials\); remote:nvidia\/parakeet-tdt-0.6b-v3 #1 failed \(input\); remote:Qwen\/Qwen3-ASR-1.7B #1 failed \(input\)/)
   })
 
   it('stops between attempts when the owner cancels, surfacing the failure it had', async () => {

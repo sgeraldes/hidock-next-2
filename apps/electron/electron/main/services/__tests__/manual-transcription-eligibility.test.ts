@@ -106,8 +106,8 @@ describe('manual transcription value override', () => {
     run('INSERT INTO schema_version (version) VALUES (74)')
     closeDatabase()
     await initializeDatabase()
-    expect(LATEST_SCHEMA_VERSION).toBe(75)
-    expect(queryOne<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')?.version).toBe(75)
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(75)
+    expect(queryOne<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')?.version).toBe(LATEST_SCHEMA_VERSION)
     for (const table of ['diarized_segments', 'transcript_withheld_metadata']) {
       expect(queryOne('SELECT name FROM sqlite_master WHERE type = ? AND name = ?', ['table', table])).toEqual({ name: table })
     }

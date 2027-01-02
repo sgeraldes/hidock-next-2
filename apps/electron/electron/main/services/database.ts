@@ -44,7 +44,11 @@ export function hasDecisionLabelRecoveryFailed(): boolean {
   return decisionLabelRecoveryFailed
 }
 
-const SCHEMA_VERSION = 75
+const SCHEMA_VERSION = 76
+
+const AGENT_TRANSCRIPTION_PRIVACY_DDL = `CREATE TABLE IF NOT EXISTS agent_transcription_privacy (
+  recording_id TEXT PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE
+)`
 
 const DECISION_LABELS_DDL = `CREATE TABLE IF NOT EXISTS decision_label_sets (
     id TEXT PRIMARY KEY,
@@ -595,6 +599,8 @@ CREATE TABLE IF NOT EXISTS config (
     value TEXT,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+
+${AGENT_TRANSCRIPTION_PRIVACY_DDL};
 
 -- Processing queue
 CREATE TABLE IF NOT EXISTS transcription_queue (
@@ -3552,6 +3558,7 @@ const MIGRATIONS: Record<number, () => void> = {
     database.run(WITHHELD_METADATA_DDL)
     console.log('Migration v75 complete')
   },
+  76: () => getDatabase().run(AGENT_TRANSCRIPTION_PRIVACY_DDL),
 }
 
 /**
@@ -5842,6 +5849,7 @@ export async function getFailedTranscriptsForReanalysis(
   }
   const eligibility = `FROM transcripts t JOIN recordings r ON r.id = t.recording_id
       WHERE (t.summary IS NULL OR t.summary = 'Analysis failed' OR t.title_suggestion IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM agent_transcription_privacy a WHERE a.recording_id = t.recording_id)
         AND r.deleted_at IS NULL AND COALESCE(r.personal, 0) = 0
         -- A transcript nothing may be built on is never summarized. It used to
         -- reach the brain and be dropped after, and its 'cancelled' run never

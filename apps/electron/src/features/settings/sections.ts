@@ -164,7 +164,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     label: 'Transcription',
     description: 'The provider that turns recordings into transcripts, and its settings.',
     icon: AudioLines,
-    keywords: ['gemini', 'local asr', 'vibevoice', 'api key', 'model', 'live', 'microphone']
+    keywords: ['gemini', 'remote worker', 'api key', 'model', 'live', 'microphone']
   },
   {
     id: 'speakers',

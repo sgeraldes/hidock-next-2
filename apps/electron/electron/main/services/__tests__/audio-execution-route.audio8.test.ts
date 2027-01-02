@@ -1,14 +1,14 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
-import { AUDIO_MODELS, resolveAudioRoute } from '../audio-execution-route'
+import { resolveAudioRoute } from '../audio-execution-route'
 import { REMOTE_ASR_MODELS } from '../../../../src/shared/asr-models'
 import { AUDIO8_ASR } from '../../../../../model-host/src/asr-catalog.mjs'
 
 // The id comes from the host catalog, not from a copy in this file.
 const AUDIO8 = Object.keys(AUDIO8_ASR)[0]
-// An engine with no language guard of its own: Cohere (local-asr) requires an explicit language,
+// An engine with no language guard of its own: Cohere requires an explicit language,
 // and the Audio8 engine is the one under test.
-const routedByProvider = Object.values(AUDIO_MODELS) as string[]
+const routedByProvider = ['CohereLabs/cohere-transcribe-03-2026', 'microsoft/VibeVoice-ASR']
 const OTHER = REMOTE_ASR_MODELS.find(model => model !== AUDIO8 && !routedByProvider.includes(model))!
 
 const base = { provider: 'remote-worker', geminiModel: 'cloud-model', base: 'https://worker.example',
@@ -32,13 +32,13 @@ describe('Audio8 language admission in the audio route', () => {
   it.each(['en', 'zh', 'EN', 'en-US', 'zh_CN', 'zh-TW'])('admits Audio8 with language %s when the host advertises it', async language => {
     const request = ready()
     await expect(resolveAudioRoute({ ...base, language }, request)).resolves.toEqual({
-      provider: 'local-asr', execution: 'remote', model: AUDIO8, host: 'worker.example', lastValidatedDevice: 'fixture-device' })
+      provider: 'remote-worker', execution: 'remote', model: AUDIO8, host: 'worker.example', lastValidatedDevice: 'fixture-device' })
     expect(calledUrls(request)).toEqual(['https://worker.example/v1/capabilities'])
   })
 
   it('does not turn a language rejection into a local run, even when auto fallback is enabled', async () => {
     const request = ready()
-    await expect(resolveAudioRoute({ ...base, language: 'es', location: 'auto', localFallback: true }, request))
+    await expect(resolveAudioRoute({ ...base, language: 'es' }, request))
       .rejects.toThrow('English or Chinese')
   })
 

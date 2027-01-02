@@ -5,7 +5,6 @@ import { REMOTE_ASR_MODELS, REMOTE_ASR_LABELS } from '../../../../src/shared/asr
 import { ASR_MODELS as HOST_ASR_MODELS, ONNX_ASR, PHOTON_ASR, NATIVE_ASR, MOSS_ASR, AUDIO8_ASR }
   from '../../../../../model-host/src/asr-catalog.mjs'
 import { ASR_MODELS as HOST_RUNTIME_ASR_MODELS } from '../../../../../model-host/src/asr.mjs'
-import { AUDIO_MODELS } from '../audio-execution-route'
 
 const client = [...REMOTE_ASR_MODELS] as string[]
 const host = [...HOST_ASR_MODELS] as string[]
@@ -44,14 +43,7 @@ describe('ASR catalog parity between the client selector and the model host', ()
     expect(new Set(grouped).size, 'an engine appears in two runtime groups').toBe(grouped.length)
     expect(grouped.filter(id => !host.includes(id)), 'runtime group entry missing from the catalog set').toEqual([])
     expect(host.filter(id => !grouped.includes(id)).sort(), 'catalog engines without a runtime group')
-      .toEqual([AUDIO_MODELS['local-asr'], AUDIO_MODELS.vibevoice].sort())
-  })
-
-  it('knows the two models the client routes by provider', () => {
-    for (const id of Object.values(AUDIO_MODELS)) {
-      expect(client, `client selector lacks ${id}`).toContain(id)
-      expect(host, `host catalog lacks ${id}`).toContain(id)
-    }
+      .toEqual(['CohereLabs/cohere-transcribe-03-2026', 'microsoft/VibeVoice-ASR'].sort())
   })
 
   it('has one Audio8 engine, the only one whose route guard restricts languages', () => {

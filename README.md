@@ -60,6 +60,10 @@ are deleted after 90 days, with a 1 GiB cap. Settings > Assistant has two switch
 and "Keep the text of my queries". Turning off the second erases stored query text. Nothing leaves
 the machine through query recording.
 
+## Transcripts for local agents
+
+[Configure Claude Code, Codex, or OpenCode](docs/agent-transcripts.md) to search recordings, read stored transcripts with speaker labels and timestamps, and submit audio to HiDock's transcription queue.
+
 ## Device documentation
 
 The [device guide](docs/devices/README.md) covers model/version gates, stored recordings, realtime channels, software markers and safe development. Exact official H1E6.3.0 is acquired and decoded. The deployed app captures paired PCM without a provider, exports individual lanes and adds native software markers with observed MP3 persistence. The [full experimental firmware build](research/rea/REPORT-H1E-6.3.0-RECORDING-BUILD.md) includes stereo MP3 profiles, gain, native WAV and default-off automatic rules;10 exact-image recording cases and11 independent decodes pass. It is uninstalled. Physical source identities, persistence and recovery remain unverified.

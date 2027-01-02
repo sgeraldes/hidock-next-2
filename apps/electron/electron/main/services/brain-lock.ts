@@ -74,7 +74,7 @@ export function readBrainLock(path: string): BrainLock | null {
  */
 export function writeBrainLock(path: string, lock: BrainLock, renameFile: typeof renameSync = renameSync): void {
   const tmp = `${path}.${process.pid}.tmp`
-  writeFileSync(tmp, JSON.stringify(lock, null, 2), 'utf-8')
+  writeFileSync(tmp, JSON.stringify(lock, null, 2), { encoding: 'utf-8', mode: 0o600 })
   // On Windows a rename over a file that another process has open fails with
   // EPERM, EBUSY or EACCES. Three things read this file routinely (the headless
   // brain's watch, the app's watchdog, the bridge while it waits), so a collision
