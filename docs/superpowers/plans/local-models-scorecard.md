@@ -8,15 +8,31 @@ RTX 4090 de GAMESTATION. Puntajes locales de las variantes y revisiones medidas.
 | glimmer-q4km | Referencia de cuantización de Glimmer | 30/30 | 21/30 | 22/24 | 11/16 | 13/20 | 11/20 | 61.57 / 53.25 | 41.87 |
 | qwen36-q4km | Visión con colocación híbrida explícita | 1/30 | 0/30 | 17/24 | 1/16 | 13/20 | 10/20 | 0.00 / 0.00 | 75.39 |
 | gemma4-q4km | Visión y SQL con menor memoria | 1/30 | 0/30 | 21/24 | 7/16 | 12/20 | 9/20 | 21.44 / 10.27 | 84.41 |
-| qwen38-q4kxl | Visión para OCR y gráficos | 27/30 | — | 20/24 | 11/16 | 15/20 | 13/20 | 46.83 / 47.97 | 41.98 |
-| inkling2-iq4nl | OCR interactivo | 24/30 | — | 21/24 | 8/16 | 10/20 | 13/20 | 52.28 / 43.52 | 107.76 |
-| nanbeige-q4km | Texto ligero | 21/30 | — | 22/24 | 2/16 | — | — | 50.74 / 51.25 | 154.24 |
+| qwen38-q4kxl | Visión para OCR y gráficos | 27/30 | 10/30 | 20/24 | 11/16 | 15/20 | 13/20 | 46.83 / 47.97 | 41.98 |
+| inkling2-iq4nl | OCR interactivo | 24/30 | 12/30 | 21/24 | 8/16 | 10/20 | 13/20 | 52.28 / 43.52 | 107.76 |
+| nanbeige-q4km | Texto ligero | 21/30 | 11/30 | 22/24 | 2/16 | — | — | 50.74 / 51.25 | 154.24 |
 | nemotron-bolt-q4km | Llamadas simuladas a herramientas con menor memoria | 13/30 | — | 22/24 | 13/16 | — | — | 59.49 / 51.21 | 170.38 |
 | qwen4-iq2xs | Generación rápida y análisis de gráficos | 25/30 | — | 23/24 | 10/16 | 16/20 | 12/20 | 60.47 / 53.85 | 138.22 |
 
 FLORES: 10 casos por dirección. chrF++ incluye cada intento, con hipótesis vacía para respuestas truncadas o fallidas. Decode: 128 tokens, tres repeticiones. Qwen3.6 utiliza el rerun con 32/41 capas GPU. Las tareas de código y BFCL son offline y las llamadas son simuladas. Confirmar el alcance y los errores por fila en los artefactos.
 
-Generación de código: un intento por problema y 81 ejemplos públicos. Glimmer INT4 completó la primera tanda con 19/30 problemas, 53/81 ejemplos y p95 de 41,75 s sobre los 19 aciertos. Glimmer Q4_K_M logró 21/30, 58/81 ejemplos y p95 de 81,14 s. En los 18 problemas que ambos resolvieron, Q4_K_M tardó 2,17× en la mediana pareada. Qwen3.6 y Gemma 4 obtuvieron 0/30 cada uno, con 30 truncamientos por variante bajo la configuración de referencia. Cinco variantes siguen pendientes en la misma corrida.
+Generación de código: un intento por problema y 81 ejemplos públicos. Glimmer INT4 completó la primera tanda con 19/30 problemas, 53/81 ejemplos y p95 de 41,75 s sobre los 19 aciertos. Glimmer Q4_K_M logró 21/30, 58/81 ejemplos y p95 de 81,14 s. En los 18 problemas que ambos resolvieron, Q4_K_M tardó 2,17× en la mediana pareada. Qwen3.6 y Gemma 4 obtuvieron 0/30 cada uno, con 30 truncamientos por variante bajo la configuración de referencia. Qwen3.8 completó 10/30 y 27/81 ejemplos, con diez vencimientos y diez truncamientos. Su p95 entre aciertos fue 78,42 s. Inkling 2 Mini completó 12/30 y 32/81 ejemplos, con 18 truncamientos y p95 de 14,41 s entre aciertos. Nanbeige 3B completó 11/30 y 29/81 ejemplos, con 19 truncamientos y p95 de 12,22 s entre aciertos. Dos variantes siguen pendientes en la misma corrida.
+
+## Calidad de generación de Python por dificultad
+
+| Variante | Fácil | Intermedia | Difícil | Truncados | Errores de captura | p95 de aciertos (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| gemma4-q4km | 0/10 | 0/10 | 0/10 | 30 | 0 | — |
+| glimmer-int4 | 9/10 | 7/10 | 3/10 | 7 | 0 | 41.75 |
+| glimmer-q4km | 9/10 | 8/10 | 4/10 | 7 | 0 | 81.14 |
+| qwen36-q4km | 0/10 | 0/10 | 0/10 | 30 | 0 | — |
+| qwen38-q4kxl | 10/10 | 0/10 | 0/10 | 10 | 10 | 78.42 |
+| inkling2-iq4nl | 9/10 | 3/10 | 0/10 | 18 | 0 | 14.41 |
+| nanbeige-q4km | 9/10 | 2/10 | 0/10 | 19 | 0 | 12.22 |
+
+La latencia se calcula sobre los problemas aprobados. Los errores de
+captura incluyen solicitudes que agotaron la espera. La calificación usa
+solo ejemplos públicos y requiere aprobar todos los ejemplos del problema.
 
 ## Tareas de texto y herramientas de Next
 
@@ -111,7 +127,7 @@ Un caso de recuperación por longitud. Los cinco modelos acertaron la clave y el
 
 ### Síntesis de voz
 
-**VoxCPM2** · Lectura local de respuestas y resúmenes en español. Puntaje Next **sin medir**. Criterios de evaluación: inteligibilidad, pronunciación, latencia de primer audio, RTF y VRAM. [Ficha en el informe](local-models-overnight-report.md#voxcpm2-para-salida-hablada).
+**VoxCPM2** · Lectura local de respuestas y resúmenes en español. Puntaje Next **sin medir**. Referencia pública de OpenBMB en español: 3,80 % de error sobre voz sintetizada en CV3-eval. Criterios locales: inteligibilidad, pronunciación, primer fragmento de audio, RTF y VRAM. [Ficha en el informe](local-models-overnight-report.md#voxcpm2-para-salida-hablada).
 
 ## Referencia oficial ya medida
 
