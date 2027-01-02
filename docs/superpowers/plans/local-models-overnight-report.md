@@ -12,14 +12,71 @@ documenta el índice externo y las técnicas de adaptación en inferencia.
   incrementales. Qwen4 IQ2_XS registró 138,83 ms, 125,13 tok/s y 12.276 MiB.
   El resultado por prompt está en
   `.diagnostics/glimmer15/analysis/warm-ttft-20270101/result.json`.
-- Coexistencia Glimmer + Nemotron ASR a 8K/32K: el coordinador terminó
-  sin lanzar GPU porque encontró un manifiesto del 21 de diciembre sin
-  resultado en el intercambio remoto. El Programador de tareas devolvió
-  acceso denegado en la comprobación posterior. Se conserva el manifiesto
-  anterior hasta verificar por un canal autorizado el estado de la tarea.
+- Coexistencia Glimmer INT4 + Nemotron 3.5 ASR confirmada a 8K y 32K.
+  La corrida reusó los pesos existentes y ejecutó un caso de recuperación
+  exacta por contexto, con 53/53 capas CUDA. El ASR procesó el mismo WAV
+  sintético de 256,5 s en las tres fases y conservó las tres frases de control.
+  El tiempo de worker ASR fue 7,09 s en solitario, 9,94 s a 8K y 17,12 s a 32K.
+  Glimmer pasó de 3,17 a 3,96 s con 7.414 tokens de entrada y de 10,30 a
+  11,20 s con 31.999 tokens. Los picos totales fueron 17.925/18.261 MiB de
+  VRAM y 37.831/37.821 MiB de RAM. Al cerrar ambos ensayos quedaron 1.635 MiB
+  de VRAM en uso y Model Host respondió ready. Es un chequeo funcional de
+  recuperación a contexto largo y contención, con un caso por condición.
+  Recibo y telemetría en `.diagnostics/glimmer15/coexistence/`.
 - La pantalla de selección muestra las métricas de Speed y Precision solo
   cuando la revisión preparada coincide con la revisión medida. Los otros
   candidatos se conservan en el cuadro de puntajes.
+- Processing y los perfiles ya están en `main` local, commit `86c745c7`.
+  El registro de integración verificó autoría, build y pruebas. El servicio
+  habitual continuaba en 0.6.4 al corte. Falta verificar publicación y uso
+  efectivo de la nueva versión en la instalación habitual.
+- Gemma 4 12B Heretic, Inkling 2 Mini y Nemotron Bolt completaron el control
+  ASR a solas. A 8K y 32K, el runner anterior rehusó cargar los modelos
+  ante la primera muestra fuera de los umbrales de GPU/RAM. Los recibos se
+  conservaron en `finalists/<modelo>/attempt-1`. El runner actualizado
+  mantiene los umbrales y espera hasta 30 segundos por tres muestras
+  consecutivas dentro de ellos. Qwen4 IQ2_XS está preparado con ambos
+  fragmentos del GGUF existentes, verificación de cada huella y colocación
+  explícita de 33 capas solicitadas para reservar margen a ASR.
+- Qwen4 IQ2_XS completó 8K y 32K con 33/42 capas CUDA verificadas y recuperación
+  exacta en ambos contextos. El ASR tardó 6,981 s solo, 8,731 s a 8K y 11,479 s
+  a 32K, con 3/3 frases de control por fase. El LLM solo/conjunto tardó
+  4,328/4,602 s con 7.420 tokens y 11,835/15,175 s con 31.985 tokens.
+  El solapamiento medido duró 4,602 s y 11,401 s. Los picos totales fueron
+  13.358/13.868 MiB de VRAM y 35.337/35.384 MiB de RAM. Recibo en
+  `.diagnostics/glimmer15/coexistence/finalists/qwen4-iq2xs/result.json`.
+  Con estas configuraciones, Qwen4 dejó más margen a ASR a 32K y Glimmer
+  terminó antes la respuesta del LLM. La comparación incluye colocaciones
+  distintas y un caso de recuperación por contexto.
+- Gemma 4 12B Heretic completó el reintento con 49/49 capas CUDA y
+  recuperación exacta. ASR solo: 6,930 s. A 8K y 32K: 10,173/13,951 s.
+  El LLM solo/conjunto tardó 3,561/4,377 s con 7.413 tokens y
+  7,280/8,222 s con 31.989 tokens. Picos de VRAM total 11.412/11.820 MiB
+  y RAM total 31.410/31.780 MiB. Su pico queda por debajo de Glimmer, Qwen4 e Inkling. Los requisitos
+  de ejecución en otras GPU siguen siendo proyecciones.
+
+- Inkling 2 Mini IQ4_NL completó ambos contextos con 46/49 capas CUDA.
+  ASR solo: 7,051 s. Con el LLM: 10,097 s a 8K y 12,901 s a 32K.
+  El LLM solo/conjunto tardó 4,987/7,080 s con 7.424 tokens y
+  15,502/19,692 s con 31.991 tokens. El solapamiento efectivo fue
+  7,080/12,790 s. Picos totales de VRAM 19.258/19.971 MiB y RAM
+  40.559/40.487 MiB. Recuperación exacta y 3/3 frases de control en
+  cada fase. Recibo en `.diagnostics/glimmer15/coexistence/finalists/inkling2-iq4nl/result.json`.
+
+- Nemotron Bolt E4B Q4_K_M completó 8K y 32K con 43/43 capas CUDA.
+  ASR solo: 7,045 s. Con el LLM: 7,170 s a 8K y 9,108 s a 32K.
+  El LLM solo/conjunto tardó 0,561/0,459 s con 7.413 tokens y
+  2,415/3,415 s con 31.989 tokens. El solapamiento efectivo fue
+  0,459/3,415 s. Picos totales de VRAM 6.824/7.232 MiB y RAM
+  27.305/26.939 MiB. Recibo en
+  `.diagnostics/glimmer15/coexistence/finalists/nemotron-bolt-q4km/result.json`.
+
+En este control, Bolt deja el mayor margen para el ASR. Su intervalo efectivo
+de concurrencia también es el más corto. La prueba mide recuperación de una
+clave y validación de tres frases, con una corrida por condición. No permite
+extrapolar al WER de una reunión o a generación larga que mantenga la GPU
+ocupada. Inkling conserva su candidatura para OCR interactivo. Para tareas de
+texto, usar los resultados de calidad por tarea antes de elegir por consumo.
 
 Resultados actualizados al 21 dic. 2026, 02:27 UTC. Nueve variantes verificadas por SHA-256. La primera ronda de velocidad se ejecutó el 20 dic. de 04:28 a 04:57 UTC. Ocho mediciones de velocidad provienen de esa ronda y Qwen3.6 aporta su repetición con colocación explícita. RTX 4090, llama.cpp b13489, tres repeticiones de pp512 y tg128. Los resultados de calidad de la primera ronda usaron un servidor con contexto 2048. Los resultados públicos corresponden a la ronda posterior.
 
@@ -30,10 +87,10 @@ El [plan de referencia](local-agent-models-benchmark.md) distingue microbenchmar
 | Requisito del plan | Cobertura comprobada y cierre pendiente |
 |---|---|
 | Velocidad de cómputo | Se midieron prefill de 512 y generación de 128 tokens con tres repeticiones. Faltan prefill de 2048 y cinco repeticiones comparables. El parámetro de lote 2048 del ejecutor no establece la longitud del prompt. |
-| Latencia HTTP | Hay latencia total por respuesta, tiempos de prefill y generación del motor, y p50/p95 entre aciertos. Falta medir por streaming el primer token y el primer texto visible como eventos separados. |
+| Latencia HTTP | Hay latencia total por respuesta, tiempos de prefill y generación del motor, y p50/p95 entre aciertos. La actualización del 2 de enero incorpora la medición de streaming caliente pareada de Qwen4 y Glimmer INT4. |
 | Traducción, herramientas y visión | Cobertura de 60 traducciones por variante, 40 casos BFCL por variante y 20 ChartQA más 20 OCRBench v2 por variante con proyector, además de los 60 casos sintéticos de visión. Dos variantes carecen de proyector en la configuración ensayada. |
-| Código | Se midieron 30 predicciones de ejecución por variante. El ejecutor de GAMESTATION y el calificador de Workstation ya tienen el mismo manifiesto de 30 problemas de generación y 81 ejemplos públicos. Se verificó que el cargador lee los 30 problemas sin incluir sus ejemplos en los prompts. El calificador aislado aceptó el manifiesto ampliado, puntuó 2/2 ejemplos del control correcto y 0/2 del incorrecto. Queda ejecutar y puntuar las soluciones de los modelos. |
-| Contexto y perfiles | Hay mediciones físicas con la 4090 y proyecciones de memoria a 8K. Faltan ejecuciones a 32K, con ASR concurrente, y los perfiles con colocación ajustada a presupuestos de 8/12/16 GiB. |
+| Código | Se midieron 30 predicciones de ejecución por variante. El ejecutor de GAMESTATION y el calificador de Workstation ya tienen el mismo manifiesto de 30 problemas de generación y 81 ejemplos públicos. Se verificó que el cargador lee los 30 problemas sin incluir sus ejemplos en los prompts. El calificador aislado aceptó el manifiesto ampliado, puntuó 2/2 ejemplos del control correcto y 0/2 del incorrecto. La captura de las nueve variantes empezó el 2 de enero en GAMESTATION. WORKSTATION califica las respuestas con bubblewrap y los mismos 81 ejemplos públicos. Los resultados se incorporan al cuadro por variante al cerrar su tanda. |
+| Contexto y perfiles | Hay mediciones físicas con la 4090 y proyecciones de memoria a 8K. Cinco finalistas completaron 8K y 32K con ASR concurrente en la RTX 4090. Las proyecciones 8/12/16 GiB conservan el carácter de simulación. |
 
 | Decisión | Evidencia disponible | Evidencia que falta |
 |---|---|---|
@@ -576,3 +633,19 @@ Qwen3.8 Q4_K_XL obtuvo 28/40 en visión pública. Su 15/20 en ChartQA y 13/20 en
 Inkling 2 Mini IQ4_NL obtuvo 23/40, con 19 respuestas correctas dentro de cinco segundos. Empató el 13/20 de Qwen3.8 en OCRBench v2 y entregó 10 aciertos dentro de cinco segundos, frente a 4 de Qwen3.8. Logró 5/5 en diagramas y 0/5 en extracción de campos. Es el candidato interactivo para OCR en esta muestra.
 
 Qwen4 IQ2_XS empató a Qwen3.8 en exactitud combinada con 28/40 y obtuvo 23 respuestas correctas dentro de cinco segundos, frente a 19 de Inkling y 6 de Qwen3.8. En gráficos lideró en exactitud (16/20) y aciertos en cinco segundos (14/20), con una cola de latencia de 13,500 s en p95 entre aciertos. En OCRBench v2 quedó detrás de Inkling por un acierto total y un acierto en cinco segundos. Qwen4 logró 5/5 en diagramas y 0/5 en extracción de campos. Los siete modelos evaluados obtuvieron 0/5 en ese último subconjunto. Nanbeige y Nemotron Bolt quedaron fuera de visión porque las variantes instaladas carecían de proyector compatible en el manifiesto. El proceso de evaluación pública de GAMESTATION terminó con código 0 y se verificaron 128 archivos de evidencia en `evidence-checkpoint-40`.
+
+## VoxCPM2 para salida hablada
+
+Categoría **TTS**. Uso en Next: lectura local en español de respuestas del
+asistente y resúmenes. VoxCPM2 recibe texto y genera voz. OpenBMB publica
+2.000 millones de parámetros, 30 idiomas, salida a 48 kHz y licencia
+Apache 2.0 para código y pesos. El RTF publicado para la RTX 4090 es de
+aproximadamente 0,3 con el ejecutor de referencia y 0,13 con aceleración.
+Son cifras de OpenBMB. [Repositorio y documentación oficial](https://github.com/OpenBMB/VoxCPM).
+
+Estado del puntaje en Next: **Sin medir**. Para la ficha TTS corresponden
+inteligibilidad, pronunciación de nombres y siglas, tiempo hasta el primer
+fragmento de audio, RTF y VRAM. WER de transcripción y DER de diarización no
+aplican como puntaje del producto. La primera prueba puede usar párrafos de
+Next y la voz predeterminada, con VoxCPM 1.5 como candidato de menor tamaño si
+el presupuesto de GPU lo amerita.
