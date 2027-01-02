@@ -62,6 +62,12 @@ export interface TimedLine {
   speaker?: string | null
   /** Retained source line omitted from derived content at the owner's request. */
   timingHidden?: boolean
+  /**
+   * Which audio source the line was transcribed from. Only a finite
+   * nonnegative integer is trusted; anything else means the source is unknown
+   * and the line keeps the conservative whole-transcript rules.
+   */
+  sourceChannel?: number | null
 }
 
 const WORD = /[\p{L}\p{N}]+/gu
@@ -75,16 +81,61 @@ export function normalizedWords(text: string): string[] {
   return (text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(WORD) ?? [])
 }
 
+/** The channel index when it is a finite nonnegative integer, else null (unknown). */
+export function verifiedSourceChannel(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+}
+
+/**
+ * The lines each line is timed against. Turns from different verified source
+ * channels are separate audio streams that can speak at the same time, so a
+ * channel line is compared only with its own channel and with lines of unknown
+ * channel, which could belong to it. A line of unknown channel is compared with
+ * every line. With no verified channel there is one stream: the whole transcript.
+ */
+interface TimingStream {
+  /** Source indices in the stream, in line order. */
+  members: number[]
+  /** The lines this stream judges; the others only give it context. */
+  owns: (index: number) => boolean
+}
+
+function timingStreams(lines: TimedLine[]): TimingStream[] {
+  const channels = lines.map((line) => verifiedSourceChannel(line.sourceChannel))
+  const distinct = [...new Set(channels.filter((c): c is number => c !== null))]
+  const everyLine = lines.map((_, i) => i)
+  if (distinct.length === 0) return [{ members: everyLine, owns: () => true }]
+  const streams: TimingStream[] = []
+  if (channels.some((c) => c === null)) streams.push({ members: everyLine, owns: (i) => channels[i] === null })
+  for (const channel of distinct) {
+    streams.push({
+      members: everyLine.filter((i) => channels[i] === channel || channels[i] === null),
+      owns: (i) => channels[i] === channel
+    })
+  }
+  return streams
+}
+
 /** Indices outside the longest non-decreasing sequence, allowing small overlap.
  * O(n log n); equal starts remain in the sequence and keep their separate flag.
  * Hidden source lines retain their indices but no longer distort the sequence.
+ * Each verified source channel is ordered on its own (see timingStreams).
  */
 export function timingOutlierIndices(lines: TimedLine[]): number[] {
+  const outliers = new Set<number>()
+  for (const stream of timingStreams(lines)) {
+    for (const index of streamOutliers(lines, stream.members)) if (stream.owns(index)) outliers.add(index)
+  }
+  return [...outliers].sort((a, b) => a - b)
+}
+
+function streamOutliers(lines: TimedLine[], members: number[]): number[] {
   const tails: number[] = []
   const indices: number[] = []
   const parents = new Map<number, number>()
   const timed: number[] = []
-  lines.forEach((line, index) => {
+  members.forEach((index) => {
+    const line = lines[index]
     if (line.timingHidden || line.start === null || !Number.isFinite(line.start)) return
     timed.push(index)
     let lo = 0
@@ -123,28 +174,32 @@ export interface TimingRange {
  * Hidden and untimed lines between two of them do not split the section.
  */
 export function timingRanges(lines: TimedLine[]): TimingRange[] {
-  const outliers = timingOutlierIndices(lines)
   const ranges: TimingRange[] = []
-  let current: number[] = []
-  const close = () => {
-    if (!current.length) return
-    ranges.push({ kind: current.length === 1 ? 'odd_line' : 'mistimed_run', from: current[0], to: current[current.length - 1], lines: current })
-    current = []
-  }
-  for (const index of outliers) {
-    const last = current[current.length - 1]
-    if (last !== undefined) {
-      let adjacent = true
-      for (let between = last + 1; between < index; between++) {
-        const line = lines[between]
-        if (!line.timingHidden && line.start !== null && Number.isFinite(line.start)) { adjacent = false; break }
-      }
-      if (!adjacent) close()
+  for (const stream of timingStreams(lines)) {
+    const owned = streamOutliers(lines, stream.members).filter(stream.owns)
+    const inStream = new Set(stream.members)
+    let current: number[] = []
+    const close = () => {
+      if (!current.length) return
+      ranges.push({ kind: current.length === 1 ? 'odd_line' : 'mistimed_run', from: current[0], to: current[current.length - 1], lines: current })
+      current = []
     }
-    current.push(index)
+    for (const index of owned) {
+      const last = current[current.length - 1]
+      if (last !== undefined) {
+        let adjacent = true
+        for (let between = last + 1; between < index; between++) {
+          if (!inStream.has(between)) continue
+          const line = lines[between]
+          if (!line.timingHidden && line.start !== null && Number.isFinite(line.start)) { adjacent = false; break }
+        }
+        if (!adjacent) close()
+      }
+      current.push(index)
+    }
+    close()
   }
-  close()
-  return ranges
+  return ranges.sort((a, b) => a.from - b.from)
 }
 
 export interface DuplicateGroup {
@@ -183,6 +238,10 @@ export function duplicateGroups(lines: TimedLine[]): DuplicateGroup[] {
   const copied = new Set<number>()
   // Another voice repeating the words is an echo, never a duplicate.
   const sameVoice = (a: number, b: number) => {
+    // Two verified channels are two audio sources: the same words on both are not written twice.
+    const channelA = verifiedSourceChannel(lines[a].sourceChannel)
+    const channelB = verifiedSourceChannel(lines[b].sourceChannel)
+    if (channelA !== null && channelB !== null && channelA !== channelB) return false
     const voiceA = lines[a].speaker
     const voiceB = lines[b].speaker
     return !voiceA || !voiceB || voiceA === voiceB
@@ -233,7 +292,10 @@ export function lineIssues(lines: TimedLine[]): LineIssueCode[][] {
   const ranges = timingRanges(lines)
   const outliers = new Set(ranges.flatMap((range) => range.lines))
   const inRun = new Set(ranges.filter((range) => range.kind === 'mistimed_run').flatMap((range) => range.lines))
-  const seenStarts = new Set<number>()
+  const channels = lines.map((line) => verifiedSourceChannel(line.sourceChannel))
+  const allStarts = new Set<number>()
+  const unknownStarts = new Set<number>()
+  const channelStarts = new Map<number, Set<number>>()
   for (let i = 0; i < lines.length; i++) {
     const { start, timingHidden } = lines[i]
     if (timingHidden) continue
@@ -246,20 +308,34 @@ export function lineIssues(lines: TimedLine[]): LineIssueCode[][] {
       continue
     }
     const instant = Math.round(start * SAME_START_RESOLUTION)
-    if (seenStarts.has(instant)) out[i].push('repeated_start')
-    seenStarts.add(instant)
+    const channel = channels[i]
+    let own: Set<number> | undefined
+    if (channel !== null) {
+      own = channelStarts.get(channel)
+      if (!own) {
+        own = new Set()
+        channelStarts.set(channel, own)
+      }
+    }
+    const against = own ? [own, unknownStarts] : [allStarts]
+    if (against.some((seen) => seen.has(instant))) out[i].push('repeated_start')
+    allStarts.add(instant)
+    if (own) own.add(instant)
+    else unknownStarts.add(instant)
   }
   for (const group of duplicateGroups(lines)) for (const i of group.copies) out[i].push('duplicate_line')
-  // Pace uses the ordered sequence, never a rejected timestamp as a boundary.
-  const timed = lines.map((l, i) => ({ l, i }))
-    .filter(({ l, i }) => l.start !== null && !l.timingHidden && !outliers.has(i))
-  for (let k = 0; k < timed.length; k++) {
-    const { l, i } = timed[k]
-    const n = countWords(l.text)
+  // Pace uses the ordered sequence, never a rejected timestamp as a boundary,
+  // and a channel line's own interval, never another channel's next start.
+  const paced = lines.map((line, i) => line.timingHidden || outliers.has(i) ? { ...line, start: null } : line)
+  const limits = lineCheckEnds(paced)
+  for (let i = 0; i < paced.length; i++) {
+    const start = paced[i].start
+    if (start === null || !Number.isFinite(start)) continue
+    const n = countWords(paced[i].text)
     if (n < CRAMPED_MIN_WORDS) continue
-    const next = timed[k + 1]?.l.start ?? l.end
-    if (next === null || next === undefined) continue
-    const span = next - (l.start as number)
+    const limit = limits[i]
+    if (limit === null || limit === undefined) continue
+    const span = limit - start
     if (span <= 0 || n / span > CRAMPED_WORDS_PER_SECOND) out[i].push('cramped_lines')
   }
   return out
@@ -272,4 +348,28 @@ export function countLineIssues(perLine: LineIssueCode[][]): Record<LineIssueCod
   }
   for (const codes of perLine) for (const c of codes) counts[c]++
   return counts
+}
+
+/** Own-source interval limits shared with the audio validity gate. Linear time. */
+export function lineCheckEnds(lines: TimedLine[]): Array<number | null> {
+  const limits: Array<number | null> = lines.map(() => null)
+  const nextByChannel = new Map<number, number>()
+  let nextUnknown: number | null = null
+  let nextAny: number | null = null
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const { start, end } = lines[i]
+    if (start === null) continue
+    const channel = verifiedSourceChannel(lines[i].sourceChannel)
+    const same = channel === null ? null : (nextByChannel.get(channel) ?? null)
+    const nextIndex = channel === null ? nextAny :
+      (same !== null && nextUnknown !== null ? Math.min(same, nextUnknown) : (same ?? nextUnknown))
+    const nextStart = nextIndex === null ? null : lines[nextIndex].start
+    const ownEnd = end !== null && end > start ? end : null
+    limits[i] = channel === null ? (nextStart ?? end) :
+      (ownEnd !== null && nextStart !== null ? Math.min(ownEnd, nextStart) : (ownEnd ?? nextStart ?? end))
+    nextAny = i
+    if (channel === null) nextUnknown = i
+    else nextByChannel.set(channel, i)
+  }
+  return limits
 }

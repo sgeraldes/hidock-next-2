@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ipcMain } from 'electron'
+import { dialog, ipcMain } from 'electron'
 import { registerModelHostHandlers } from '../model-host-handlers'
 import {
   checkModelHost,
   pairWithModelHost,
-  resetModelHostHealthCache,
+  resetModelHostHealthCache, revokeOwnPairing,
   sendHfTokenToModelHost,
+  manageModelHost,
   setModelHostStepAside,
   getModelHostDiagnostics,
   repairModelHostRuntime,
@@ -17,14 +18,16 @@ import {
 import { getConfig, saveConfig } from '../../services/config'
 
 vi.mock('electron', () => ({
+  dialog: { showOpenDialog: vi.fn(), showMessageBox: vi.fn() },
   ipcMain: { handle: vi.fn() },
 }))
 
 vi.mock('../../services/model-host-client', () => ({
   checkModelHost: vi.fn(),
   pairWithModelHost: vi.fn(),
-  resetModelHostHealthCache: vi.fn(),
+  resetModelHostHealthCache: vi.fn(), revokeOwnPairing: vi.fn(),
   sendHfTokenToModelHost: vi.fn(),
+  manageModelHost: vi.fn(),
   setModelHostStepAside: vi.fn(),
   getModelHostDiagnostics: vi.fn(),
   repairModelHostRuntime: vi.fn(),
@@ -107,6 +110,7 @@ describe('Model Host IPC handlers', () => {
   })
 
   it('forces a live health request when Settings checks a host', async () => {
+    configWith(PAIRED)
     vi.mocked(checkModelHost).mockResolvedValue(null)
 
     await expect(handlerFor(handlers, 'model-host:check')({}, { url: 'gamestation:8765' }))
@@ -119,7 +123,17 @@ describe('Model Host IPC handlers', () => {
     )
   })
 
-  it('pairs with an empty code (the host’s automatic window), then hands the host its token and the step-aside choice', async () => {
+  it('does not send a saved pairing token to a different draft address', async () => {
+    configWith(PAIRED)
+    vi.mocked(checkModelHost).mockResolvedValue(null)
+    await handlerFor(handlers, 'model-host:check')({}, { url: 'https://other-computer:8766' })
+    expect(checkModelHost).toHaveBeenCalledWith(
+      { url: 'https://other-computer:8766', token: '' }, expect.any(Function), { forceRefresh: true },
+    )
+    expect(sendHfTokenToModelHost).not.toHaveBeenCalled()
+  })
+
+  it('pairs with an empty code (the host’s automatic window), and sends only the step-aside choice', async () => {
     configWith({ ...PAIRED, modelHostToken: '' })
     vi.mocked(pairWithModelHost).mockResolvedValue({ token: 'new-token' })
 
@@ -130,12 +144,12 @@ describe('Model Host IPC handlers', () => {
       transcription: { modelHostUrl: 'gamestation:8765', modelHostToken: 'new-token' },
     })
     const settings = { url: 'gamestation:8765', token: 'new-token' }
-    expect(sendHfTokenToModelHost).toHaveBeenCalledWith(settings, 'hf_local')
+    expect(sendHfTokenToModelHost).not.toHaveBeenCalled()
     expect(setModelHostStepAside).toHaveBeenCalledWith(settings, 'games')
-    expect(result).toEqual({ success: true, setup: { status: 'validating' } })
+    expect(result).toEqual({ success: true })
   })
 
-  it('pairs even when this computer has no Hugging Face token, and says so', async () => {
+  it('pairs even when this computer has no Hugging Face token', async () => {
     configWith({ ...PAIRED, localAsrHfToken: '' })
     vi.mocked(pairWithModelHost).mockResolvedValue({ token: 'new-token' })
     const result = (await handlerFor(handlers, 'model-host:pair')({}, { url: 'gamestation:8765', code: '' })) as {
@@ -143,20 +157,35 @@ describe('Model Host IPC handlers', () => {
       warning?: string
     }
     expect(result.success).toBe(true)
-    expect(result.warning).toMatch(/Hugging Face token/)
     expect(sendHfTokenToModelHost).not.toHaveBeenCalled()
   })
 
-  it('on Check, sends the token again to a host that is still waiting for it', async () => {
+  it('reads readiness without sending credentials, then grants access only on request', async () => {
     configWith(PAIRED)
-    vi.mocked(checkModelHost)
-      .mockResolvedValueOnce({ version: '0.3.0', state: 'ready', capabilities: [], setup: { status: 'needs-token' }, stepAside: 'games' } as never)
-      .mockResolvedValueOnce({ version: '0.3.0', state: 'ready', capabilities: [], setup: { status: 'validating' }, stepAside: 'games' } as never)
-    const result = (await handlerFor(handlers, 'model-host:check')({}, { url: 'gamestation:8765' })) as {
-      health: { setup: { status: string } }
-    }
-    expect(sendHfTokenToModelHost).toHaveBeenCalledWith({ url: 'gamestation:8765', token: 'saved-token' }, 'hf_local')
-    expect(result.health.setup.status).toBe('validating')
+    vi.mocked(checkModelHost).mockResolvedValue({
+      version: '0.3.0', state: 'ready', capabilities: [], setup: { status: 'needs-token' }, stepAside: 'games',
+    })
+    expect(await handlerFor(handlers, 'model-host:check')({}, { url: 'gamestation:8765' })).toMatchObject({
+      health: { setup: { status: 'needs-token' } },
+    })
+    expect(sendHfTokenToModelHost).not.toHaveBeenCalled()
+    expect(await handlerFor(handlers, 'model-host:grant-hf-access')({})).toMatchObject({
+      success: true, setup: { status: 'validating' },
+    })
+    expect(sendHfTokenToModelHost).toHaveBeenCalledWith({ url: PAIRED.modelHostUrl, token: PAIRED.modelHostToken },
+      PAIRED.localAsrHfToken)
+  })
+
+  it('uses the paired connection for host commands and rejects client-supplied addresses and unsupported values', async () => {
+    const manage = handlerFor(handlers, 'model-host:manage')
+    expect(await manage({}, { backend: 'cpu' })).toMatchObject({ success: false })
+    configWith(PAIRED)
+    expect(await manage({}, { backend: 'cpu', url: 'https://other' })).toMatchObject({ success: false })
+    expect(await manage({}, { cpuPercent: 101 })).toMatchObject({ success: false })
+    expect(manageModelHost).not.toHaveBeenCalled()
+    expect(await manage({}, { action: 'pause-admission' })).toMatchObject({ success: true })
+    expect(manageModelHost).toHaveBeenCalledWith({ url: PAIRED.modelHostUrl, token: PAIRED.modelHostToken },
+      { action: 'pause-admission' })
   })
 
   it('on Check, leaves a ready host alone', async () => {
@@ -252,9 +281,15 @@ describe('Model Host IPC handlers', () => {
       diagnostics: { torch: { cudaAvailable: false } },
     })
     await expect(handlerFor(handlers, 'model-host:repair')({})).resolves.toEqual({ success: true, setup: { status: 'repairing' } })
-    await expect(
-      handlerFor(handlers, 'model-host:update')({}, { path: 'G:\\x\\HiDock-Model-Host-0.3.1-Setup.exe' })
-    ).resolves.toEqual({ success: true })
+    const update = handlerFor(handlers, 'model-host:update')
+    vi.mocked(dialog.showOpenDialog).mockResolvedValue({
+      canceled: false, filePaths: ['G:\\x\\HiDock-Model-Host-0.3.1-Setup.exe']
+    })
+    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+    await expect(update({}, { path: 'ignored' })).resolves.toMatchObject({ success: false })
+    expect(sendModelHostUpdate).not.toHaveBeenCalled()
+    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+    await expect(update({})).resolves.toEqual({ success: true })
     expect(getModelHostDiagnostics).toHaveBeenCalledWith(settings)
     expect(repairModelHostRuntime).toHaveBeenCalledWith(settings)
     expect(sendModelHostUpdate).toHaveBeenCalledWith(settings, 'G:\\x\\HiDock-Model-Host-0.3.1-Setup.exe')
@@ -298,12 +333,19 @@ describe('Model Host IPC handlers', () => {
     expect(result.error).toMatch(/not paired/)
   })
 
+  it.each([true, false])('reports whether the paired host confirmed revocation (%s)', async revoked => {
+    configWith(PAIRED)
+    vi.mocked(revokeOwnPairing).mockResolvedValueOnce(revoked)
+    expect(await handlerFor(handlers, 'model-host:forget')({})).toEqual({ success: true, revoked })
+    expect(saveConfig).toHaveBeenCalledTimes(1)
+  })
+
   it('clears the health cache when Settings forgets a host', async () => {
     await expect(handlerFor(handlers, 'model-host:forget')({})).resolves.toEqual({ success: true })
 
     expect(resetModelHostHealthCache).toHaveBeenCalledTimes(1)
     expect(saveConfig).toHaveBeenCalledWith({
-      transcription: { modelHostUrl: '', modelHostToken: '' },
+      transcription: { modelHostUrl: '', modelHostToken: '', modelHostCertificatePem: '' },
     })
   })
 })

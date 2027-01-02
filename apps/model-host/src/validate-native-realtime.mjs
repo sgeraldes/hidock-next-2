@@ -4,7 +4,8 @@ import { connect } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { nativeRealtimeRuntime } from './realtime-native-runtime.mjs'
-import { realtimeFingerprint } from './realtime-readiness.mjs'
+import { exerciseStereoRealtime } from './validate-native-stereo-realtime.mjs'
+import { realtimeFingerprint, stereoRealtimeFingerprint } from './realtime-readiness.mjs'
 import { REALTIME_MODEL } from './realtime-gateway.mjs'
 import { loadConfig, updateConfigFile } from './config.mjs'
 
@@ -148,10 +149,12 @@ async function portClosed(port) {
   })
 }
 
-export async function validateInstalledRealtime({ root, sample, language, alreadyStopped }) {
+export async function validateInstalledRealtime({ root, sample, language, alreadyStopped, secondSample }) {
   if (alreadyStopped !== true) throw Error('Explicit already-stopped authorization is required')
   if (statSync(sample).size > 600000) throw Error('Fixture exceeds validation byte bound')
   const wav = readFileSync(sample), pcm = parseValidationWav(wav)
+  if (secondSample && statSync(secondSample).size > 600000) throw Error('Second fixture exceeds validation byte bound')
+  const stereoPcm = secondSample ? [pcm, parseValidationWav(readFileSync(secondSample))] : undefined
   const lockPath = join(root, 'asr-preparing.lock')
   const lock = openSync(lockPath, 'wx') // Same exclusion guard as engine preparation; never remove somebody else's lock.
   try {
@@ -161,19 +164,23 @@ export async function validateInstalledRealtime({ root, sample, language, alread
       if (!await portClosed(port)) throw Error('Host must remain stopped during realtime validation')
     }
     const pythonPath = config.pythonPath || join(root, 'runtime', 'python', 'python.exe')
-    const fingerprint = realtimeFingerprint(pythonPath, root)
-    const report = await exerciseRealtime({ pcm, language, startRuntime: nativeRealtimeRuntime({ pythonPath, root,
-      workerPath: join(dirname(fileURLToPath(import.meta.url)), '..', 'resources', 'speaker-linking', 'worker.py') }) })
-    if (!report.success || realtimeFingerprint(pythonPath, root) !== fingerprint) throw Error('Realtime validation failed; readiness not written')
-    const proof = { ...report, testedAt: new Date().toISOString(), fingerprint, sourceHash: digest(wav) }
-    updateConfigFile({ realtimeAsrValidation: proof }, file)
+    const fingerprintFor = stereoPcm ? stereoRealtimeFingerprint : realtimeFingerprint
+    const fingerprint = fingerprintFor(pythonPath, root)
+    const startRuntime = nativeRealtimeRuntime({ pythonPath, root,
+      workerPath: join(dirname(fileURLToPath(import.meta.url)), '..', 'resources', 'speaker-linking', 'worker.py') })
+    const report = stereoPcm ? await exerciseStereoRealtime({ pcm: stereoPcm, language, startRuntime })
+      : await exerciseRealtime({ pcm, language, startRuntime })
+    if (!report.success || fingerprintFor(pythonPath, root) !== fingerprint) throw Error('Realtime validation failed; readiness not written')
+    const proof = { ...report, testedAt: new Date().toISOString(), fingerprint,
+      ...(stereoPcm ? { sourceHashes: stereoPcm.map(digest) } : { sourceHash: digest(wav) }) }
+    updateConfigFile(stereoPcm ? { realtimeStereoAsrValidation: proof } : { realtimeAsrValidation: proof }, file)
     return proof
   } finally { closeSync(lock); unlinkSync(lockPath) }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [root, sample, language, stopped] = process.argv.slice(2)
-  validateInstalledRealtime({ root, sample, language, alreadyStopped: stopped === '--already-stopped' })
+  const [root, sample, language, stopped, secondSample] = process.argv.slice(2)
+  validateInstalledRealtime({ root, sample, language, alreadyStopped: stopped === '--already-stopped', secondSample })
     .then(proof => console.log(JSON.stringify(proof)))
     .catch(() => { console.error('Native realtime validation failed; no readiness proof written.'); process.exitCode = 1 })
 }

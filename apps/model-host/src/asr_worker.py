@@ -142,6 +142,8 @@ def main() -> None:
     torch.set_num_threads(threads)
     torch.set_num_interop_threads(1)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if os.environ.get("HIDOCK_HOST_REQUIRE_CUDA") == "1" and device != "cuda":
+        raise RuntimeError("CUDA is unavailable under the host execution policy")
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     started = time.monotonic()
     tokens = 0

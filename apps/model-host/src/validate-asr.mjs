@@ -2,6 +2,7 @@ import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { loadConfig, loadSecrets, updateConfigFile } from './config.mjs'
 import { runAsr, ASR_MODELS } from './asr.mjs'
+import { COHERE_V2_ASR } from './asr-catalog.mjs'
 import { asrRuntimeFingerprint } from './asr-readiness.mjs'
 import { execFileSync } from 'node:child_process'
 import { unlinkSync, mkdirSync } from 'node:fs'
@@ -18,6 +19,10 @@ const result = await runAsr(sample, { pythonPath, hostRoot: root,
   model, language: 'en', cpuPercent: config.cpuPercent || 50, timeoutMs: 15 * 60 * 1000,
   ffmpegPath: join(install, 'ffmpeg.exe'), hfToken: loadSecrets(join(root, 'secrets.json')).hfToken })
 if (!result.text.trim() || !result.segments.length) throw new Error('No transcript returned for the spoken test')
+if (COHERE_V2_ASR[model] &&
+    !result.segments.some(row => row.timestampSource === 'model-word-timestamps' && row.words?.length > 1)) {
+  throw new Error('Cohere Transcribe 2 returned no usable word timestamps for the spoken test')
+}
 const latest = loadConfig(file)
 updateConfigFile({ asrModels: [...new Set([...(latest.asrModels || []), model])],
   asrValidation: { ...latest.asrValidation, [model]: { testedAt: new Date().toISOString(),

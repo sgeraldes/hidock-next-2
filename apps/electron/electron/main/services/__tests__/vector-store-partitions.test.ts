@@ -26,17 +26,22 @@ import { VECTOR_CACHE_FILENAME } from '../vector-cache'
 import * as vectorCache from '../vector-cache'
 import * as vectorModule from '../vector-store'
 import { SemanticIndexMaintenance } from '../semantic-index-maintenance'
-vi.mock('../config',()=>({getConfig:()=>({brains:{taskRouting:{embed:'model-host-embed'},enabled:{'model-host-embed':true},modelHostEmbedding:{spaceId:'test-space'}},transcription:{modelHostUrl:'https://fixture:8766'}})}))
+vi.mock('../config',()=>({getConfig:()=>({processingTasks:{search:{execution:deps.execution}},brains:{taskRouting:{embed:'model-host-embed'},enabled:{'model-host-embed':true},modelHostEmbedding:{spaceId:'test-space'}},transcription:{modelHostUrl:'https://fixture:8766'}})}))
 vi.mock('../../recovery-mode',()=>({isRecoveryMode:()=>false}))
-vi.mock('../brains/model-host-embed-brain',()=>({readRemoteEmbeddingSpace:async()=>({spaceId:'test-space'})}))
+vi.mock('../brains/model-host-embed-brain', async importOriginal => ({
+  ...await importOriginal<typeof import('../brains/model-host-embed-brain')>(),
+  readRemoteEmbeddingSpace: async () => ({ spaceId: 'test-space' })
+}))
 
 let CACHE_DIR: string
 let CACHE_FILE: string
 
 const deps = vi.hoisted(() => ({
   activeProvider: 'gemini-api' as string | null,
+  execution: undefined as 'local' | 'remote' | undefined,
   embedCalls: [] as Array<{ texts: string[]; opts: { purpose?: string; expectedProviderId?: string | null } }>,
   queryEmbedding: [1, 0, 0] as number[],
+  indexEmbedding: [1, 0, 0] as number[],
   onBatch: undefined as undefined | (() => void),
 }))
 
@@ -49,7 +54,7 @@ vi.mock('../embeddings', () => ({
     generateEmbeddings: async (texts: string[], opts?: { purpose?: string; expectedProviderId?: string | null }) => {
       deps.embedCalls.push({ texts, opts: opts ?? {} })
       deps.onBatch?.()
-      return texts.map(() => [1, 0, 0])
+      return texts.map(() => deps.indexEmbedding)
     },
     activeProviderId: async () => deps.activeProvider,
   }),
@@ -91,8 +96,10 @@ beforeEach(async () => {
   CACHE_DIR = mkdtempSync(join(tmpdir(), 'vs-partitions-cache-test-'))
   CACHE_FILE = join(CACHE_DIR, VECTOR_CACHE_FILENAME)
   deps.activeProvider = 'gemini-api'
+  deps.execution = undefined
   deps.embedCalls = []
   deps.queryEmbedding = [1, 0, 0]
+  deps.indexEmbedding = [1, 0, 0]
   deps.onBatch = undefined
   SQL = await initSqlJs()
   dbInstance = new SQL.Database()
@@ -115,25 +122,72 @@ async function freshStore(): Promise<VectorStore> {
 describe('VectorStore provider partitions', () => {
   const longTranscript = Array.from({ length: 10 }, (_, i) => `Section ${i} ${'relevant meeting detail '.repeat(20)}`).join('. ')
 
-  it('executes bounded maintenance through real VectorStore and reopens its SQLite ledger without repeating saved chunks', async () => {
+  it('commits 16 remote chunks and resumes only the 17th after reopening the SQLite ledger', async () => {
     deps.activeProvider='model-host-embed:test-space'
+    const transcript = Array.from({ length: 17 }, (_, i) => `Section ${i} ${'meeting detail '.repeat(30)}`).join('. ')
     dbInstance!.run("CREATE TABLE recordings(id TEXT);CREATE TABLE transcripts(recording_id TEXT,full_text TEXT);INSERT INTO recordings VALUES ('fixture')")
-    dbInstance!.run('INSERT INTO transcripts VALUES (?,?)',['fixture',longTranscript])
+    dbInstance!.run('INSERT INTO transcripts VALUES (?,?)',['fixture',transcript])
     const store=await freshStore()
     vi.spyOn(vectorModule,'getVectorStore').mockReturnValue(store)
     const maintenance=new SemanticIndexMaintenance()
     const run=maintenance.start({maxBatches:1})
     await maintenance.waitForIdle();await store.waitForIdle()
-    expect(maintenance.status()).toMatchObject({state:'paused',batches:1,indexedChunks:4})
+    expect(maintenance.status()).toMatchObject({state:'paused',batches:1,indexedChunks:16})
+    expect(deps.embedCalls.map(call => call.texts.length)).toEqual([16])
+    expect(dbInstance!.exec('SELECT COUNT(*) FROM vector_embeddings')[0].values[0][0]).toBe(16)
+    expect(dbInstance!.exec('SELECT recording_id, embed_provider FROM vector_index_pending')[0].values)
+      .toEqual([['fixture', deps.activeProvider]])
     const saved=deps.embedCalls.flatMap(call=>call.texts)
     const bytes=dbInstance!.export();dbInstance!.close();dbInstance=new SQL.Database(bytes)
     const resumed=new SemanticIndexMaintenance()
     expect(resumed.status().state).toBe('paused')
     deps.embedCalls=[]
     resumed.control('resume',run.runId!);await resumed.waitForIdle()
-    expect(resumed.status()).toMatchObject({state:'paused',batches:2,indexedChunks:8})
-    expect(deps.embedCalls).toHaveLength(1)
+    expect(resumed.status()).toMatchObject({state:'paused',batches:2,indexedChunks:17,completedRecordings:1})
+    expect(deps.embedCalls.map(call => call.texts.length)).toEqual([1])
     expect(deps.embedCalls[0].texts.some(text=>saved.includes(text))).toBe(false)
+    expect(dbInstance!.exec('SELECT COUNT(*), COUNT(DISTINCT chunk_index) FROM vector_embeddings')[0].values[0])
+      .toEqual([17, 17])
+    expect(dbInstance!.exec('SELECT COUNT(*) FROM vector_index_pending')[0].values[0][0]).toBe(0)
+  })
+
+  it('budgets remote batches by serialized UTF-8 bytes and resumes at the first uncommitted chunk', async () => {
+    deps.activeProvider = 'model-host-embed:test-space'
+    const store = await freshStore()
+    const text = '界'.repeat(16000 * 5)
+    const metadata = { recordingId: 'multibyte', maxBatches: 2 }
+    expect(await store.indexTranscript(text, metadata)).toBe(4)
+    expect(deps.embedCalls.map(call => call.texts.length)).toEqual([2, 2])
+    expect(await store.indexTranscript(text, metadata)).toBe(1)
+    expect(deps.embedCalls.map(call => call.texts.length)).toEqual([2, 2, 1])
+    for (const { texts } of deps.embedCalls) {
+      expect(Buffer.byteLength(JSON.stringify(texts), 'utf8')).toBeLessThanOrEqual(131072)
+    }
+    expect(deps.embedCalls.flatMap(call => call.texts).join('')).toBe(text)
+  })
+
+  it('keeps local ONNX batches at four chunks', async () => {
+    deps.activeProvider = 'local-onnx-embed'
+    const store = await freshStore()
+    expect(await store.indexTranscript(longTranscript, { recordingId: 'local', maxBatches: 1 })).toBe(4)
+    expect(deps.embedCalls.map(call => call.texts.length)).toEqual([4])
+  })
+
+  it('counts JSON escaping and stops before sending the next remote batch after exclusion', async () => {
+    deps.activeProvider = 'model-host-embed:test-space'
+    const store = await freshStore()
+    let eligible = true
+    const text = '"'.repeat(16000 * 5)
+    const result = await store.indexTranscript(text, {
+      recordingId: 'escaped',
+      shouldGenerate: () => eligible,
+      shouldPersist: () => eligible,
+      onBatchCommitted: () => { eligible = false }
+    })
+    expect(result).toBe(0)
+    expect(deps.embedCalls.map(call => call.texts.length)).toEqual([4])
+    expect(dbInstance!.exec('SELECT COUNT(*) FROM vector_embeddings')[0].values[0][0]).toBe(4)
+    expect(dbInstance!.exec('SELECT COUNT(*) FROM vector_index_pending')[0].values[0][0]).toBe(1)
   })
 
   it('bounds oversized paragraphs and persists only the requested batch budget', async () => {
@@ -202,6 +256,23 @@ describe('VectorStore provider partitions', () => {
     for (const [, content] of first) expect(sent).not.toContain(content)
     expect(dbInstance!.exec("SELECT COUNT(*), COUNT(DISTINCT chunk_index) FROM vector_embeddings WHERE recording_id='resume'")[0].values[0])
       .toEqual([count + 4, count + 4])
+  })
+
+  it('admits only one request per recording and partition, then reuses the saved vectors', async () => {
+    const store = await freshStore()
+    let overlap: Promise<number> | undefined
+    deps.onBatch = () => {
+      overlap ??= store.indexTranscript('Same recording content', { recordingId: 'overlap' })
+      // The provider stub is synchronous; observe rejection before the first request settles.
+      void overlap.catch(() => {})
+    }
+    expect(await store.indexTranscript('Same recording content', { recordingId: 'overlap' })).toBe(1)
+    await expect(overlap).rejects.toThrow('already being indexed')
+    deps.onBatch = undefined
+    expect(await store.indexTranscript('Same recording content', { recordingId: 'overlap' })).toBe(0)
+    expect(deps.embedCalls).toHaveLength(1)
+    expect(dbInstance!.exec("SELECT COUNT(*) FROM vector_embeddings WHERE recording_id='overlap'")[0].values)
+      .toEqual([[1]])
   })
 
   it('replaces changed text at the same index instead of keeping the old vector', async () => {
@@ -503,4 +574,50 @@ it('carries a captured fingerprint through indexing instead of stamping a newly 
   expect(deps.embedCalls[0].opts.expectedProviderId).toBe('model-host-embed:space-a')
   const rows = dbInstance!.exec("SELECT embed_provider FROM vector_embeddings WHERE recording_id='remote-race'")
   expect(rows).toEqual([])
+})
+
+it('rejects a different embedding space before submitting a strict search query', async () => {
+  deps.activeProvider = 'model-host-embed:old-space'
+  deps.queryEmbedding = deps.indexEmbedding = Array.from({ length: 2048 }, (_, index) => index === 0 ? 1 : 0)
+  const store = await freshStore()
+  await store.indexTranscript('Old embedding space fixture', { recordingId: 'old-space-source' })
+  deps.activeProvider = 'local-onnx-embed'
+  deps.execution = 'local'
+  deps.embedCalls = []
+  await expect(store.searchEmbeddingIndexIssue()).resolves.toContain('cannot search the existing index')
+  await expect(store.search('query fixture')).rejects.toThrow('cannot search the existing index')
+  await expect(store.searchWithinMeeting('missing-meeting', 'query fixture')).rejects.toThrow('cannot search the existing index')
+  expect(deps.embedCalls).toEqual([])
+})
+
+it('indexes and searches the selected separated space without replacing the earlier partition', async () => {
+  deps.activeProvider = 'model-host-embed:old-space'
+  deps.queryEmbedding = deps.indexEmbedding = Array.from({ length: 2048 }, (_, index) => index === 0 ? 1 : 0)
+  const store = await freshStore()
+  await store.indexTranscript('Older version of the embedding space fixture', { recordingId: 'shared-recording' })
+  deps.execution = 'remote'
+  deps.activeProvider = 'model-host-embed:current-space'
+  await store.indexTranscript('Current version of the embedding space fixture', { recordingId: 'shared-recording' })
+  const results = await store.search('fixture')
+  expect(results.map(result => result.document.metadata.embedProvider)).toEqual(['model-host-embed:current-space'])
+  const rows = dbInstance!.exec(
+    "SELECT DISTINCT embed_provider FROM vector_embeddings WHERE recording_id='shared-recording' ORDER BY embed_provider"
+  )
+  expect(rows[0].values).toEqual([['model-host-embed:current-space'], ['model-host-embed:old-space']])
+  expect(deps.embedCalls.at(-1)?.opts).toMatchObject({
+    purpose: 'query', expectedProviderId: 'model-host-embed:current-space', expectedExecution: 'remote',
+  })
+})
+
+it('loads a compatible persisted partition for the first strict query before background startup', async () => {
+  deps.activeProvider = 'model-host-embed:qualified-space'
+  deps.queryEmbedding = deps.indexEmbedding = Array.from({ length: 2048 }, (_, index) => index === 0 ? 1 : 0)
+  const writer = await freshStore()
+  await writer.indexTranscript('A fixture already stored in the selected space.', { recordingId: 'restored-source' })
+  deps.execution = 'remote'
+  const cold = createStore()
+  await expect(cold.search('fixture')).resolves.toHaveLength(1)
+  expect(deps.embedCalls.at(-1)?.opts).toMatchObject({
+    purpose: 'query', expectedProviderId: 'model-host-embed:qualified-space', expectedExecution: 'remote',
+  })
 })

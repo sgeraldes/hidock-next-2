@@ -319,18 +319,16 @@ export function useOperations() {
           dateCreated: r.dateRecorded.toISOString()
         }))
       )
+      for (const refusal of skipped) {
+        if (refusal.skip !== 'already-queued') releaseDownloadBookkeeping(refusal.filename)
+      }
       drainDownloadQueue()
       // D-022: report the real count, and account for the rest.
       if (queued.length === 0) {
-        // Release only the files with no work left to run: an 'already-queued'
-        // file still has a pending download that needs this scope to be picked
-        // up when auto-download is off.
+        // Existing pending downloads still need their scope when auto-download is off.
         const stillPending = new Set(
           skipped.filter((s) => s.skip === 'already-queued').map((s) => s.filename)
         )
-        for (const r of eligible) {
-          if (!stillPending.has(r.deviceFilename)) releaseDownloadBookkeeping(r.deviceFilename)
-        }
         toast({
           title: stillPending.size > 0 ? 'Already in the download queue' : 'Nothing queued',
           description: skipped[0]?.reason ?? 'All selected files were skipped',

@@ -234,6 +234,8 @@ export interface CalendarSyncResult {
 }
 
 export interface AppConfig {
+  processingTasks?: import('../shared/processing-task-settings').ProcessingTaskSelections
+  generationProfiles?: import('../shared/generation-profiles').GenerationTaskSelections
   version: string
   storage: {
     dataPath: string
@@ -262,6 +264,7 @@ export interface AppConfig {
     maiTranscribeApiKey?: string
     maiTranscribeEndpoint?: string
     transcriptionExecution?: 'local' | 'remote' | 'auto'
+    processingDestination?: 'prefer-remote' | 'remote' | 'local' | null
     recordedAudioChannelMode?: 'preserve' | 'mixed'
     remoteAsrModel?: string
     /**
@@ -320,6 +323,7 @@ export interface AppConfig {
     speakerSetupDismissedFingerprint?: string
     /** Realtime channel the user pinned; absent or null = measure it. */
     liveMicChannel?: 0 | 1 | null
+    liveTranscriptionProvider?: 'gemini-live' | 'remote-nemotron' | 'local-nemotron'
     /** Realtime channel measured in an earlier session; a warm start only. */
     liveMicChannelMeasured?: 0 | 1 | null
     autoTranscribe: boolean

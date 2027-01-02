@@ -57,16 +57,18 @@ describe('OllamaBrain', () => {
 
   it('chat() forwards to OllamaService.chat with options', async () => {
     const signal = new AbortController().signal
+    const responseSchema = { type: 'array', items: { type: 'string' } }
     const out = await brain.chat([{ role: 'user', content: 'hi' }], {
       systemPrompt: 'sys',
       temperature: 0.2,
       maxTokens: 50,
+      responseSchema,
       signal,
     })
     expect(out).toBe('ollama chat')
     expect(mockChat).toHaveBeenCalledWith(
       [{ role: 'user', content: 'hi' }],
-      expect.objectContaining({ systemPrompt: 'sys', temperature: 0.2, maxTokens: 50, signal })
+      expect.objectContaining({ systemPrompt: 'sys', temperature: 0.2, maxTokens: 50, responseSchema, signal })
     )
   })
 

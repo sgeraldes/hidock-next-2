@@ -6439,6 +6439,8 @@ export function deleteRecordingCascade(
         /* vector_embeddings not yet created — nothing to remove */
       }
 
+      clearPendingVectorIndex(recordingId)
+
       // 3. Knowledge captures + every child (FKs are OFF, so delete explicitly).
       if (captureIds.length) {
         for (const child of [
@@ -7334,6 +7336,12 @@ export function updateRecordingTranscriptionStatus(id: string, transcriptionStat
   run('UPDATE recordings SET transcription_status = ? WHERE id = ?', [transcriptionStatus, id])
 }
 
+function clearPendingVectorIndex(recordingId: string): void {
+  if (queryOne("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vector_index_pending'")) {
+    runNoSave('DELETE FROM vector_index_pending WHERE recording_id = ?', [recordingId])
+  }
+}
+
 /**
  * Retire stale AI-derived content when a reprocess conclusively returns
  * `no_speech`. The original recording and user-authored title survive. An
@@ -7362,6 +7370,7 @@ export function retireGeneratedContentForNoSpeech(recordingId: string): void {
     } catch {
       // The vector table is created lazily.
     }
+    clearPendingVectorIndex(recordingId)
 
     const captureIds = queryAll<{ id: string }>(
       'SELECT id FROM knowledge_captures WHERE source_recording_id = ?',
@@ -8243,6 +8252,7 @@ export interface CompleteProcessingRunInput {
   tool?: string | null
   model?: string | null
   version?: string | null
+  execution?: ProcessingRun['execution']
   outputRefs?: Record<string, unknown> | string[]
   usage?: Record<string, unknown>
   estimatedCostAmount?: number | null
@@ -8257,7 +8267,7 @@ export function completeProcessingRun(id: string, result: CompleteProcessingRunI
     run(
     `UPDATE processing_runs SET status = ?, completed_at = ?, transcript_id = COALESCE(?, transcript_id),
        provider = COALESCE(?, provider), tool = COALESCE(?, tool), model = COALESCE(?, model), version = COALESCE(?, version),
-       output_refs = ?, usage_json = ?, estimated_cost_amount = ?, estimated_cost_currency = ?,
+       execution = COALESCE(?, execution), output_refs = ?, usage_json = ?, estimated_cost_amount = ?, estimated_cost_currency = ?,
        cost_method = ?, quality_status = ?, quality_json = ?, error_message = NULL
      WHERE id = ?`,
     [
@@ -8268,6 +8278,7 @@ export function completeProcessingRun(id: string, result: CompleteProcessingRunI
       result.tool ?? null,
       result.model ?? null,
       result.version ?? null,
+      result.execution ?? null,
       result.outputRefs ? JSON.stringify(result.outputRefs) : null,
       result.usage ? JSON.stringify(result.usage) : null,
       result.estimatedCostAmount ?? null,

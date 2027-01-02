@@ -33,24 +33,56 @@ export function parseActivity(output) {
   return { model: 'energy-vad-safety-v1', modelVersion: '1', device: 'cpu',
     status: noSpeech ? 'no_speech' : 'speech_present', durationSeconds: duration,
     nonSilentSeconds, nonSilentRatio, silenceSeconds: duration - nonSilentSeconds, activityIntervals,
+    silenceThresholdDb: -45, minimumSilenceSeconds: 0.25,
+    meanVolumeDb: volume(output, 'mean_volume'), maxVolumeDb: volume(output, 'max_volume'),
+    reasonCodes: noSpeech ? [nonSilentSeconds <= 0.25 ? 'no_audio_activity' : 'insufficient_sustained_audio_activity'] : [],
     resourcePolicy: { threads: 1, runtimeThreads: 1, priority: 'below-normal' } }
+}
+
+function volume(output, key) {
+  const value = output.match(new RegExp(key + ': +(-?[0-9.]+) dB'))?.[1]
+  return value && Number.isFinite(Number(value)) ? Number(value) : null
 }
 
 /** One bounded decoder, without a model or full-file buffering. */
 export async function runVad(audioPath, options) {
   if (!options.ffmpegPath) throw new Error('VAD runtime unavailable')
   if (options.signal?.aborted) throw new Error('VAD cancelled')
+  if (options.model !== 'energy-vad-stereo-v2') return detect(audioPath, options)
+  // One upload. Serial decoders bound the CPU budget and never average opposite-phase tracks.
+  const tracks = []
+  for (const sourceChannel of [0, 1]) {
+    if (options.signal?.aborted) throw new Error('VAD cancelled')
+    tracks.push({ ...await detect(audioPath, options, sourceChannel), sourceChannel })
+  }
+  if (tracks[0].durationSeconds !== tracks[1].durationSeconds) throw new Error('VAD channel duration mismatch')
+  return { model: options.model, modelVersion: '2', device: 'cpu', tracks,
+    durationSeconds: tracks[0].durationSeconds, resourcePolicy: tracks[0].resourcePolicy }
+}
+
+function detect(audioPath, options, channel) {
+  const select = channel === undefined ? '' : 'pan=mono|c0=c' + channel + ','
   return new Promise((resolve, reject) => {
     let stopReason = null
     const abort = () => { stopReason = new Error('VAD cancelled'); child.kill() }
     const child = execFile(options.ffmpegPath,
       ['-hide_banner', '-nostats', '-threads', '1', '-filter_threads', '1', '-i', audioPath,
-        '-af', 'silencedetect=noise=-45dB:d=0.25,volumedetect', '-f', 'null', '-'],
+        '-map', '0:a:0', '-af', select + 'silencedetect=noise=-45dB:d=0.25,volumedetect', '-f', 'null', '-'],
       { windowsHide: true, timeout: Math.min(options.timeoutMs || 300000, 300000), maxBuffer: 10 * 1024 ** 2 },
       (error, _stdout, stderr) => {
         options.signal?.removeEventListener('abort', abort)
         if (stopReason || error) { reject(stopReason || error); return }
-        try { resolve(parseActivity(stderr)) } catch (parseError) { reject(parseError) }
+        try {
+          // FFmpeg's pan filter fills an absent channel with silence. Verify the mapped input stream.
+          if (channel !== undefined) {
+            const stream = stderr.split('Stream mapping:', 1)[0].split(/\r?\n/)
+              .find(line => /^\s*Stream #0:\d+.*Audio:/.test(line))
+            if (!stream || !/,\s*(?:stereo|2 channels)(?:\s*[,()]|\s*$)/.test(stream)) {
+              throw new Error('Stereo activity detection requires a two-channel audio stream')
+            }
+          }
+          resolve(parseActivity(stderr))
+        } catch (parseError) { reject(parseError) }
       })
     try { if (child.pid) setPriority(child.pid, constants.priority.PRIORITY_BELOW_NORMAL) }
     catch (error) { stopReason = error; child.kill() }

@@ -43,19 +43,26 @@ export function mergeChannelResults(results, manifest, mapping) {
       }
       segments.push({ ...row, speaker: label(row.speaker), sourceChannel, channelRole: provenance.role,
         channelProvenance: provenance.evidence,
+        ...(row.speakerScope === 'recording' ? { speakerScope: 'recording-channel' } : {}),
         ...(row.acousticSpeakers ? { acousticSpeakers: row.acousticSpeakers.map(label) } : {}),
         ...(row.acousticTurns ? { acousticTurns: row.acousticTurns.map(turn => ({ ...turn, speaker: label(turn.speaker) })) } : {}) })
     }
   }
   segments.sort((a, b) => a.start - b.start || a.sourceChannel - b.sourceChannel)
   const { speakers: _singleChannelSpeakers, diarizationStatus: _status,
-    diarizationUnavailableSegments: _missing, speakerEmbeddingsAvailable: _embeddings, ...base } = results[0].result
+    diarizationUnavailableSegments: _missing, speakerEmbeddingsAvailable: _embeddings,
+    diarizationModel: _model, diarizationModelVersion: _version, diarizationDevice: _device,
+    diarizationUnavailableReason: _reason, diarizationSegments: _turns, ...base } = results[0].result
   const missing = segments.filter(row => row.diarizationStatus === 'unavailable').length
   const hasDiarization = results.some(row => row.result.diarizationStatus !== undefined)
+  const timestampSources = new Set(segments.map(row => row.timestampSource).filter(Boolean))
   return { ...base, channelMode: 'separate', sourceChannels: manifest.channels,
     sourceAudioSha256: manifest.sourceSha256, audioSeconds: manifest.durationSeconds,
     decodedSampleRate: 16000, decodedFrames: Math.round(manifest.durationSeconds * 16000),
-    ...(hasDiarization ? { diarizationStatus: missing ? 'degraded' : 'window-scoped-clusters',
+    ...(timestampSources.size ? { timestampSource: timestampSources.size > 1 ? 'mixed' : [...timestampSources][0] } : {}),
+    ...(hasDiarization ? { diarizationStatus: missing ? 'degraded' : !segments.length ? 'no-speech'
+      : results.some(row => row.result.diarizationStatus === 'recording-scoped-clusters')
+        ? 'recording-channel-scoped-clusters' : 'window-scoped-clusters',
       diarizationUnavailableSegments: missing,
       speakerEmbeddingsAvailable: !missing && results.every(row => row.result.speakerEmbeddingsAvailable === true) } : {}),
     activeChannels: results.map(row => row.sourceChannel).sort((a, b) => a - b),
@@ -65,7 +72,14 @@ export function mergeChannelResults(results, manifest, mapping) {
       return { sourceChannel, status: 'completed', model: result.model,
       modelVersion: result.modelVersion, device: result.device, segmentCount: result.segments.length,
       wallSeconds: result.wallSeconds, outputTokens: result.outputTokens,
+      ...(result.speechWindows ? { speechWindows: result.speechWindows } : {}),
       diarizationStatus: result.diarizationStatus, diarizationUnavailableSegments: result.diarizationUnavailableSegments,
+      ...(result.diarizationModel ? { diarizationModel: result.diarizationModel,
+        diarizationModelVersion: result.diarizationModelVersion, diarizationDevice: result.diarizationDevice,
+        diarizationSegments: result.diarizationSegments?.map(turn => ({
+          ...turn, speaker: `ch${sourceChannel}:${turn.speaker}`,
+        })) } : {}),
+      ...(result.diarizationUnavailableReason ? { diarizationUnavailableReason: result.diarizationUnavailableReason } : {}),
       speakerEmbeddingsAvailable: result.speakerEmbeddingsAvailable }
     }),
     segments, text: segments.map(row => row.text).join('\n'),
@@ -74,7 +88,7 @@ export function mergeChannelResults(results, manifest, mapping) {
       ? results.reduce((sum, item) => sum + item.result.outputTokens, 0) : undefined }
 }
 
-export async function runSeparateChannels(audio, options, runMono, split = runDiarization) {
+export async function runSeparateChannels(audio, options, runMono, split = runDiarization, enrich, runFullMono = runMono) {
   const started = Date.now()
   const deadline = started + (options.timeoutMs || 300000)
   const remaining = () => {
@@ -96,6 +110,14 @@ export async function runSeparateChannels(audio, options, runMono, split = runDi
         !Array.isArray(manifest.tracks) || manifest.tracks.length !== manifest.channels) throw new Error('Invalid channel split manifest')
     if (channelMap.some(row => row.sourceChannel >= manifest.channels)) throw new Error('Channel map refers to absent source channel')
     if (activeChannels?.some(index => index >= manifest.channels)) throw new Error('Active channel refers to absent source channel')
+    // Mixed stereo is an explicit legacy policy. A request for mono windows
+    // must not silently reinterpret two tracks as independent output.
+    if (options.windowedMono && manifest.channels !== 1) {
+      const result = await runFullMono(audio, { ...options, timeoutMs: remaining() })
+      const enriched = enrich ? await enrich(audio, result, { ...options, timeoutMs: remaining() }) : result
+      return { ...enriched, segmentation: options.segmentation,
+        speechWindows: { mode: 'full-lane', reason: 'original-mixed-layout' } }
+    }
     const results = []
     for (let sourceChannel = 0; sourceChannel < manifest.channels; sourceChannel++) {
       if (options.signal?.aborted) throw new Error('Channel ASR cancelled')
@@ -108,6 +130,18 @@ export async function runSeparateChannels(audio, options, runMono, split = runDi
       if (options.signal?.aborted) throw new Error('Channel ASR cancelled')
       results.push({ sourceChannel, result })
     }
-    return { ...mergeChannelResults(results, manifest, channelMap), wallSeconds: (Date.now() - started) / 1000 }
+    // Finish the transcripts first so a slow acoustic pass cannot prevent ASR
+    // on the remaining track. Reserve a share of the remaining time for each.
+    if (enrich) {
+      for (const [index, entry] of results.entries()) {
+        const timeoutMs = Math.floor((deadline - Date.now()) / (results.length - index))
+        entry.result = await enrich(join(directory, `channel-${entry.sourceChannel}.wav`), entry.result,
+          { ...options, timeoutMs, extension: '.wav' })
+      }
+    }
+    const result = options.windowedMono ? results[0].result : mergeChannelResults(results, manifest, channelMap)
+    if (options.segmentation && !options.windowedMono) delete result.speechWindows
+    return { ...result, ...(options.segmentation ? { segmentation: options.segmentation } : {}),
+      wallSeconds: (Date.now() - started) / 1000 }
   } finally { await rm(directory, { recursive: true, force: true }) }
 }

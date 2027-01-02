@@ -110,6 +110,21 @@ describe('transcript integrity storage', () => {
     expect(row('tx-short').integrity_status).toBe('broken')
   })
 
+  it('persists and rechecks legitimate simultaneous speech without losing either physical channel', () => {
+    seed('rec-stereo-parallel', 6)
+    const turns = [0, 1].map(sourceChannel => ({ sourceChannel, channelRole: 'unknown',
+      channelProvenance: 'unverified', speaker: 'Speaker unresolved',
+      speakerAssignment: 'unresolved-no-diarization', start: 0, end: 6,
+      text: Array.from({ length: 30 }, (_, index) => `channel${sourceChannel}word${index}`).join(' ') }))
+    insertTranscript({ id: 'tx-stereo-parallel', recording_id: 'rec-stereo-parallel',
+      full_text: turns.map(turn => turn.text).join('\n'), language: 'es', speakers: JSON.stringify(turns) })
+    expect(row('tx-stereo-parallel').integrity_status).toBe('ok')
+    refreshTranscriptIntegrity('rec-stereo-parallel')
+    expect(row('tx-stereo-parallel').integrity_status).toBe('ok')
+    const stored = queryOne<{ speakers: string }>('SELECT speakers FROM transcripts WHERE id=?', ['tx-stereo-parallel'])!
+    expect(JSON.parse(stored.speakers)).toEqual(turns)
+  })
+
   it('lets the owner accept a flagged transcript, and a replacement loses the acceptance', async () => {
     seed('rec-acc', 60)
     const flagged = segs([[0, 'a'], [3, 'b'], [3, 'c']])

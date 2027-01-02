@@ -73,15 +73,15 @@ describe('the model host in words', () => {
     )
   })
 
-  it('waiting for the token, which this computer sends', () => {
+  it('waiting for the token, which requires explicit access', () => {
     expect(withSetup({ status: 'needs-token' }).text).toBe(
-      'gamestation:8765 is waiting for the Hugging Face token from this computer. Press Check to send it.'
+      'gamestation:8765 is waiting for the Hugging Face token from this computer. Grant access in Processing > Computers.'
     )
   })
 
   it('waiting for a token this computer does not have', () => {
     expect(at({ hasHfToken: false, health: { ...base.health!, capabilities: [], setup: { status: 'needs-token' } } }).text).toBe(
-      'gamestation:8765 needs a Hugging Face token and this computer has none. Add it in Settings > Secrets.'
+      'gamestation:8765 needs a Hugging Face token and this computer has none. Add it in Settings > Secrets and grant access in Processing > Computers.'
     )
   })
 

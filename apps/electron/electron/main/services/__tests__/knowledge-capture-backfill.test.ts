@@ -158,6 +158,15 @@ describe('ensureKnowledgeCaptureForRecording', () => {
 })
 
 describe('ensureNoSpeechKnowledgeCapture', () => {
+  it('does not classify a policy skip with detected speech as garbage during backfill', () => {
+    seedRecording('r-brief', { filename: 'brief.wav' })
+    run(`UPDATE recordings SET status = 'no_speech', transcription_status = 'no_speech' WHERE id = 'r-brief'`)
+    run(`INSERT INTO processing_runs (id, recording_id, stage, provider, status, started_at, quality_status)
+      VALUES ('brief-check', 'r-brief', 'vad', 'model-host', 'completed', CURRENT_TIMESTAMP, 'speech_present')`)
+    expect(ensureNoSpeechKnowledgeCapture('r-brief')).toBeNull()
+    expect(queryOne("SELECT id FROM knowledge_captures WHERE source_recording_id = 'r-brief'")).toBeFalsy()
+  })
+
   it('creates a transcript-free capture and deterministically marks it garbage', () => {
     seedRecording('r-no-speech', { filename: 'silence.wav' })
     run("UPDATE recordings SET status = 'no_speech', transcription_status = 'no_speech' WHERE id = ?", ['r-no-speech'])

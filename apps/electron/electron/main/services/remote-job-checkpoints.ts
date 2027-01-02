@@ -49,13 +49,34 @@ export function hasRemoteJobIdentity(recordingId: string): boolean {
   return Boolean(queryOne('SELECT 1 FROM remote_job_checkpoints WHERE recording_id = ? LIMIT 1', [recordingId]))
 }
 
-export function listRecoverableRemoteJobs(): { recordingId: string; key: string; identity: RemoteJobIdentity }[] {
+/** Include an intent where the create response was lost before a job ID was saved. */
+export function hasUnconfirmedTranscriptionJob(recordingId: string): boolean {
+  return unconfirmedTranscriptionJobs(recordingId).length > 0
+}
+
+export function unconfirmedTranscriptionJobs(recordingId: string): Array<{ key: string; identity: RemoteJobIdentity | null }> {
+  run(REMOTE_JOB_SCHEMA)
+  return queryAll<{ request_key: string; identity_json: string }>(
+    'SELECT request_key, identity_json FROM remote_job_checkpoints WHERE recording_id = ?', [recordingId]
+  ).flatMap<{ key: string; identity: RemoteJobIdentity | null }>(row => {
+    try {
+      const identity = JSON.parse(row.identity_json) as RemoteJobIdentity
+      return (!identity.request || identity.request.stage === 'transcription') &&
+        !['completed', 'failed', 'cancelled', 'interrupted', 'cleanup-failed', 'awaiting-upload'].includes(identity.observedStatus ?? '')
+        ? [{ key: row.request_key, identity }] : []
+    } catch { return [{ key: row.request_key, identity: null }] }
+  })
+}
+
+export function listRecoverableRemoteJobs(interrupted = false): { recordingId: string; key: string; identity: RemoteJobIdentity }[] {
   run(REMOTE_JOB_SCHEMA)
   return queryAll<{ recording_id: string; request_key: string; identity_json: string }>(
     'SELECT recording_id, request_key, identity_json FROM remote_job_checkpoints').flatMap(row => {
       try {
         const identity = JSON.parse(row.identity_json) as RemoteJobIdentity
-        return identity.id && identity.request && !['completed', 'failed', 'cancelled', 'interrupted'].includes(identity.observedStatus || '')
+        const matches = interrupted ? ['interrupted', 'recovery-uncertain'].includes(identity.observedStatus || '')
+          : !['completed', 'failed', 'cancelled', 'interrupted'].includes(identity.observedStatus || '')
+        return identity.id && identity.request && matches
           ? [{ recordingId: row.recording_id, key: row.request_key, identity }] : []
       } catch { return [] }
     })

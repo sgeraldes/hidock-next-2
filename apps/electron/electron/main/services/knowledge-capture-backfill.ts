@@ -20,7 +20,6 @@
 
 import { randomUUID } from 'crypto'
 import { queryAll, queryOne, run, runInTransaction, acquireOrganizationCheckpointBudget } from './database'
-import { mainThreadBudget } from './event-loop'
 
 interface CaptureSourceRow {
   recording_id: string
@@ -95,6 +94,18 @@ export function ensureKnowledgeCaptureForRecording(recordingId: string): string 
  * applyCaptureValueClassification never overwrites quality_source='user'.
  */
 export function ensureNoSpeechKnowledgeCapture(recordingId: string): string | null {
+  return runInTransaction(() => ensureNoSpeechKnowledgeCaptureInTransaction(recordingId))
+}
+
+/** Caller owns the transaction; the yielding boot backfill groups this work by page. */
+function ensureNoSpeechKnowledgeCaptureInTransaction(recordingId: string): string | null {
+  // The queue also uses its terminal skip state for a user-selected speech minimum.
+  // A positive VAD result must never become a garbage rating on startup.
+  const latest = queryOne<{ quality_status: string | null }>(
+    `SELECT quality_status FROM processing_runs
+      WHERE recording_id = ? AND stage = 'vad' AND status IN ('completed', 'degraded')
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`, [recordingId])
+  if (latest?.quality_status === 'speech_present') return null
   let captureId = queryOne<{ id: string }>(
     'SELECT id FROM knowledge_captures WHERE source_recording_id = ?',
     [recordingId]
@@ -114,7 +125,7 @@ export function ensureNoSpeechKnowledgeCapture(recordingId: string): string | nu
     )
     if (!recording) return null
 
-    captureId = runInTransaction(() => createCaptureFromSource({
+    captureId = createCaptureFromSource({
       recording_id: recording.id,
       filename: recording.filename,
       date_recorded: recording.date_recorded,
@@ -122,7 +133,7 @@ export function ensureNoSpeechKnowledgeCapture(recordingId: string): string | nu
       summary: null,
       title_suggestion: null,
       transcript_created_at: null
-    }))
+    })
   }
 
   // Local no-speech proof is deterministic (not an LLM judgement), but the
@@ -147,6 +158,136 @@ export function ensureNoSpeechKnowledgeCapture(recordingId: string): string | nu
 export interface BackfillResult {
   created: number
   existing: number
+}
+
+export interface YieldingBackfillOptions {
+  /** Test/maintenance override; always bounded to avoid a corpus-sized page. */
+  pageSize?: number
+}
+
+const DEFAULT_BACKFILL_PAGE_SIZE = 100
+const MAX_BACKFILL_PAGE_SIZE = 500
+
+/** Return one bounded, stable page of eligible transcript sources. */
+function querySourcePage(afterRecordingId: string | null, pageSize: number): CaptureSourceRow[] {
+  const cursor = afterRecordingId === null ? '' : ' AND t.recording_id > ?'
+  const params = afterRecordingId === null ? [pageSize] : [afterRecordingId, pageSize]
+  return queryAll<CaptureSourceRow>(
+    `${CAPTURE_SOURCE_SELECT}${cursor}
+     ORDER BY t.recording_id COLLATE BINARY
+     LIMIT ?`,
+    params
+  )
+}
+
+/** Return one bounded page of locally confirmed no-speech recordings. */
+function queryNoSpeechPage(afterRecordingId: string | null, pageSize: number): Array<{ id: string }> {
+  const cursor = afterRecordingId === null ? '' : ' AND id > ?'
+  const params = afterRecordingId === null ? [pageSize] : [afterRecordingId, pageSize]
+  return queryAll<{ id: string }>(
+    `SELECT id FROM recordings
+      WHERE deleted_at IS NULL
+        AND (status = 'no_speech' OR transcription_status = 'no_speech')${cursor}
+      ORDER BY id COLLATE BINARY
+      LIMIT ?`,
+    params
+  )
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+function backfillTranscriptPage(rows: CaptureSourceRow[]): BackfillResult {
+  return runInTransaction(() => {
+    let created = 0
+    let existing = 0
+    for (const row of rows) {
+      const already = queryOne<{ id: string }>(
+        'SELECT id FROM knowledge_captures WHERE source_recording_id = ?',
+        [row.recording_id]
+      )
+      if (already) {
+        existing++
+        continue
+      }
+      createCaptureFromSource(row)
+      created++
+    }
+    return { created, existing }
+  })
+}
+
+function backfillNoSpeechPage(rows: Array<{ id: string }>): BackfillResult {
+  return runInTransaction(() => {
+    let created = 0
+    let existing = 0
+    for (const row of rows) {
+      const already = queryOne<{ id: string }>(
+        'SELECT id FROM knowledge_captures WHERE source_recording_id = ?',
+        [row.id]
+      )
+      if (!ensureNoSpeechKnowledgeCaptureInTransaction(row.id)) continue
+      if (already) existing++
+      else created++
+    }
+    return { created, existing }
+  })
+}
+
+/**
+ * Boot self-heal using keyset-paginated source reads, one bounded transaction
+ * per page, and an event-loop yield between full pages. The sync helper remains
+ * available for existing callers; boot should use this path for large libraries.
+ */
+export async function backfillKnowledgeCapturesYielding(
+  options: YieldingBackfillOptions = {}
+): Promise<BackfillResult> {
+  const pageSize = options.pageSize ?? DEFAULT_BACKFILL_PAGE_SIZE
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_BACKFILL_PAGE_SIZE) {
+    throw new RangeError(`Backfill pageSize must be an integer between 1 and ${MAX_BACKFILL_PAGE_SIZE}`)
+  }
+  // One organization pass at a time holds the checkpoint budget (#175).
+  const release = acquireOrganizationCheckpointBudget()
+  try {
+    return await backfillPages(pageSize)
+  } finally {
+    release()
+  }
+}
+
+async function backfillPages(pageSize: number): Promise<BackfillResult> {
+  let created = 0
+  let existing = 0
+  let cursor: string | null = null
+
+  while (true) {
+    const rows = querySourcePage(cursor, pageSize)
+    if (rows.length === 0) break
+    const result = backfillTranscriptPage(rows)
+    created += result.created
+    existing += result.existing
+    cursor = rows[rows.length - 1].recording_id
+    if (rows.length === pageSize) await yieldToEventLoop()
+    else break
+  }
+
+  cursor = null
+  while (true) {
+    const rows = queryNoSpeechPage(cursor, pageSize)
+    if (rows.length === 0) break
+    const result = backfillNoSpeechPage(rows)
+    created += result.created
+    existing += result.existing
+    cursor = rows[rows.length - 1].id
+    if (rows.length === pageSize) await yieldToEventLoop()
+    else break
+  }
+
+  if (created > 0) {
+    console.log(`[KnowledgeCaptureBackfill] Created ${created} capture(s) (${existing} already present)`)
+  }
+  return { created, existing }
 }
 
 /**
@@ -199,35 +340,6 @@ export function backfillKnowledgeCaptures(): BackfillResult {
     console.log(`[KnowledgeCaptureBackfill] Created ${created} capture(s) (${existing} already present)`)
   }
   return { created, existing }
-}
-
-/** Boot variant: fresh per-recording reads and committed writes between timer yields. */
-export async function backfillKnowledgeCapturesYielding(): Promise<BackfillResult> {
-  const release = acquireOrganizationCheckpointBudget()
-  try {
-    const ids = queryAll<{ recording_id: string }>('SELECT recording_id FROM transcripts')
-    const checkpoint = mainThreadBudget('KnowledgeCaptureBackfill')
-    let created = 0
-    let existing = 0
-    for (const { recording_id } of ids) {
-      await checkpoint()
-      runInTransaction(() => {
-        if (queryOne('SELECT id FROM knowledge_captures WHERE source_recording_id = ?', [recording_id])) {
-          existing++
-        } else {
-          const row = queryOne<CaptureSourceRow>(`${CAPTURE_SOURCE_SELECT} AND t.recording_id = ?`, [recording_id])
-          if (row) { createCaptureFromSource(row); created++ }
-        }
-      })
-    }
-    for (const { id } of queryAll<{ id: string }>(`SELECT id FROM recordings WHERE deleted_at IS NULL AND (status = 'no_speech' OR transcription_status = 'no_speech')`)) {
-      await checkpoint()
-      const existed = !!queryOne('SELECT id FROM knowledge_captures WHERE source_recording_id = ?', [id])
-      if (ensureNoSpeechKnowledgeCapture(id)) { if (existed) existing++; else created++ }
-    }
-    console.log(`[KnowledgeCaptureBackfill] Created ${created} capture(s) (${existing} already present)`)
-    return { created, existing }
-  } finally { release() }
 }
 
 /** All transcript source rows eligible for a capture. */

@@ -605,6 +605,7 @@ export async function backfillImageCaptureIndex(limit = 10): Promise<ImageCaptur
         subject,
         sourceType: 'image',
         captureId,
+        explicitRefresh: true,
         // Pre-provider + post-await guards INSIDE indexTranscript so an exclusion
         // committing during the embeddings await also blocks the send (round-43
         // shouldGenerate) and the persist (shouldPersist).

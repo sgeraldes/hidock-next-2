@@ -44,6 +44,7 @@ export type SettingsSectionId =
   | 'privacy'
   | 'shortcuts'
   | 'library'
+  | 'processing'
   | 'transcription'
   | 'speakers'
   | 'ai-providers'
@@ -159,6 +160,14 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     keywords: ['keyboard', 'keys', 'hotkeys', 'ctrl']
   },
   {
+    id: 'processing',
+    group: 'services',
+    label: 'Processing',
+    description: 'Manage processing computers and transcription routes.',
+    icon: Monitor,
+    keywords: ['computer', 'model host', 'gpu', 'routing']
+  },
+  {
     id: 'transcription',
     group: 'services',
     label: 'Transcription',
@@ -170,7 +179,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     id: 'speakers',
     group: 'services',
     label: 'Speakers & voices',
-    description: 'How speakers are told apart and recognized, and the model host.',
+    description: 'How speakers are told apart and recognized.',
     icon: Users,
     keywords: ['hugging face', 'token', 'pyannote', 'diarization', 'voice', 'model host', 'gpu', 'voice evidence', 'night']
   },

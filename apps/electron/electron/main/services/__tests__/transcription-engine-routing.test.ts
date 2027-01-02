@@ -8,6 +8,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { engineRouteInput, engineUnavailableReason, type AvailabilityDeps } from '../transcription-engine-routing'
 import {
+  applyDefaultProcessingDestination,
   chainForRequest,
   chainSettingsFromConfig,
   DEFAULT_FALLBACK_ENGINES,
@@ -42,6 +43,13 @@ describe('engineRouteInput', () => {
       .toEqual({ provider: 'local-asr', location: 'local' })
   })
 
+  it('distinguishes the local GPU model from the CPU fallback', () => {
+    expect(engineRouteInput({ provider: 'local', model: 'nvidia/parakeet-tdt-0.6b-v3' }))
+      .toMatchObject({ provider: 'local-asr', location: 'local', localVulkanModel: 'nvidia/parakeet-tdt-0.6b-v3' })
+    expect(engineRouteInput({ provider: 'local', model: 'cpu' }))
+      .toMatchObject({ provider: 'local-asr', location: 'local', forceCpu: true })
+  })
+
   it('leaves a requested provider to the old path', () => {
     expect(engineRouteInput({ provider: 'gemini' })).toEqual({ provider: 'gemini' })
     expect(engineRouteInput({ provider: 'requested', model: 'local-asr' })).toBeNull()
@@ -56,13 +64,26 @@ describe('engineUnavailableReason', () => {
       .toBe('No Model Host is paired')
   })
 
-  it('skips a host that is off or paused, and tries one that is busy', async () => {
+  it('reports an unknown health failure without guessing that the host is paused or busy', async () => {
     expect(await engineUnavailableReason({ provider: 'remote', model: 'm' }, deps({ checkHost: async () => null })))
-      .toMatch(/not answering/)
+      .toBe('The Model Host did not return a health response.')
     expect(await engineUnavailableReason({ provider: 'remote', model: 'm' }, deps({ checkHost: async () => health('paused', 'a game is running') })))
       .toBe('The Model Host is paused: a game is running')
     expect(await engineUnavailableReason({ provider: 'remote', model: 'm' }, deps({ checkHost: async () => health('busy') })))
       .toBeNull()
+  })
+
+  it('uses the detailed health failure and handles a throwing probe', async () => {
+    expect(await engineUnavailableReason({ provider: 'remote', model: 'm' }, deps({
+      checkHostDetailed: async () => ({
+        health: null,
+        failure: { kind: 'timeout', message: 'The Model Host health check timed out after 2000 ms.' },
+      }),
+    }))).toBe('The Model Host health check timed out after 2000 ms.')
+
+    expect(await engineUnavailableReason({ provider: 'remote', model: 'm' }, deps({
+      checkHostDetailed: async () => { throw Object.assign(new Error('do not expose'), { cause: { code: 'ECONNREFUSED' } }) },
+    }))).toBe('The Model Host connection failed (ECONNREFUSED).')
   })
 
   it('skips a model the host has not prepared, without uploading anything (27-nov-2026)', async () => {
@@ -85,14 +106,47 @@ describe('engineUnavailableReason', () => {
       .toBe('Local ASR path not configured')
     expect(checkHost).not.toHaveBeenCalled()
   })
+
+  it('skips an unconfigured local GPU even when the CPU runner exists', async () => {
+    const gpu = { provider: 'local' as const, model: 'nvidia/parakeet-tdt-0.6b-v3' }
+    expect(await engineUnavailableReason(gpu, deps())).toBe('Local Vulkan ASR is not configured')
+    expect(await engineUnavailableReason(gpu, deps({ localVulkanUnavailable: () => null }))).toBeNull()
+  })
 })
 
 describe('chain settings from config', () => {
+  it('applies the explicit default destination without introducing cloud engines', () => {
+    const legacy = chainSettingsFromConfig({})
+    expect(applyDefaultProcessingDestination(legacy, {})).toBe(legacy)
+    const remoteOnly = applyDefaultProcessingDestination(legacy, { processingDestination: 'remote', modelHostLocalFallback: true })
+    expect(remoteOnly.chain.map(step => step.provider)).toEqual(['remote'])
+    expect(remoteOnly.fallbackEnabled).toBe(false)
+    const preferRemote = applyDefaultProcessingDestination(legacy, { processingDestination: 'prefer-remote' })
+    expect(preferRemote.chain.map(step => step.provider)).toEqual(['remote'])
+    const preferWithFallback = applyDefaultProcessingDestination(legacy, {
+      processingDestination: 'prefer-remote', modelHostLocalFallback: true,
+    })
+    expect(preferWithFallback.chain[0].provider).toBe('remote')
+    expect(preferWithFallback.chain.slice(1).every(step => step.provider === 'local')).toBe(true)
+    const local = applyDefaultProcessingDestination(legacy, { processingDestination: 'local' })
+    expect(local.chain.length).toBeGreaterThan(0)
+    expect(local.chain.every(step => step.provider === 'local')).toBe(true)
+  })
+
   it('uses the measured default when nothing is saved', () => {
     const settings = chainSettingsFromConfig({})
     expect(settings.chain).toEqual([{ provider: 'configured', model: 'gemini' }, ...DEFAULT_FALLBACK_ENGINES])
     expect(settings.fallbackEnabled).toBe(true)
     expect(settings.retryPolicy.retries.quota).toBe(3)
+  })
+
+  it('applies explicit manual and transient retry policies', () => {
+    const manual = chainSettingsFromConfig({}, 'manual')
+    expect(manual.fallbackEnabled).toBe(false)
+    expect(Object.values(manual.retryPolicy.retries).every(count => count === 0)).toBe(true)
+
+    const transient = chainSettingsFromConfig({ engineRetries: { transient: 2, quota: 4 } }, 'transient')
+    expect(transient.retryPolicy.retries).toMatchObject({ transient: 2, quota: 0, incomplete: 0 })
   })
 
   it('reads the saved order, drops unreadable and repeated entries, and clamps retries', () => {
@@ -111,8 +165,18 @@ describe('chain settings from config', () => {
     expect(settings.chain).toEqual([
       { provider: 'configured', model: 'remote-worker' },
       { provider: 'remote', model: 'Qwen/Qwen3-ASR-1.7B' },
+      { provider: 'local', model: 'nvidia/parakeet-tdt-0.6b-v3' },
+      { provider: 'local', model: 'cpu' },
     ])
     expect(chainSettingsFromConfig({ provider: 'local-asr' }).chain[0]).toEqual({ provider: 'configured', model: 'local-asr' })
+  })
+
+  it('keeps saved preferences in order with CPU last', () => {
+    const preferences = ['remote:moondream/parakeet-ultra', 'local:nvidia/parakeet-tdt-0.6b-v3']
+    expect(chainSettingsFromConfig({ engineChain: preferences }).chain.map(formatEngineStep))
+      .toEqual(preferences)
+    expect(chainSettingsFromConfig({ engineChain: ['local:cpu', ...preferences] }).chain.map(formatEngineStep))
+      .toEqual([...preferences, 'local:cpu'])
   })
 
   it('takes the default when every saved entry is unreadable', () => {

@@ -5,6 +5,9 @@
  * @vitest-environment node
  */
 import { describe, expect, it, vi } from 'vitest'
+import { classifyTranscriptionError } from '../transcription-errors'
+import { RemoteWorkerNotFoundError } from '../remote-worker-jobs'
+import { noEngineCouldTakeJob } from '../transcription-engine-wait'
 import {
   DEFAULT_CHAIN_SETTINGS,
   EngineChainExhaustedError,
@@ -41,12 +44,126 @@ function deps(script: Record<string, Array<'ok' | string>>, unavailable: Record<
 }
 
 describe('runEngineChain', () => {
-  it('waits out a free-tier 429 and succeeds on Gemini without falling back', async () => {
-    const t = deps({ gemini: ['429 Rate limit exceeded ... Please retry in 39s', 'ok'] })
+  it.each(['health', 'job'])('keeps a remote %s timeout from moving the work to this computer', async stage => {
+    const key = 'remote:' + parakeet.model
+    const t = deps({ [key]: ['Remote worker timeout'], ['local:' + local.model]: ['ok'] },
+      stage === 'health' ? { [key]: 'The Model Host health check timed out after 5000 ms.' } : {})
+    await expect(runEngineChain(settings({ chain: [parakeet, local] }), t.d)).rejects.toThrow(/timed out|timeout/)
+    expect(t.calls).toEqual(stage === 'health' ? [] : [key + '#1'])
+    expect(t.record).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves remote retry-disabled messages even after a later engine failure', async () => {
+    const t = deps({ 'remote:nvidia/parakeet-tdt-0.6b-v3': ['Remote worker failed; automatic retry disabled'],
+      'local:nvidia/parakeet-tdt-0.6b-v3': ['unrelated failure'] })
+    const error = await runEngineChain(settings({ chain: [parakeet, local] }), t.d).catch(error => error)
+    expect(t.calls).toEqual(['remote:nvidia/parakeet-tdt-0.6b-v3#1', 'local:nvidia/parakeet-tdt-0.6b-v3#1'])
+    expect(t.sleeps).toEqual([])
+    expect(error.automaticRetryAllowed).toBe(false)
+    expect(error.message).toContain('automatic retry disabled')
+  })
+  it('falls back immediately on prepaid depletion carrying RESOURCE_EXHAUSTED', async () => {
+    const t = deps({ gemini: [JSON.stringify({ error: { code: 402,
+      message: 'Your prepayment credits are depleted.', status: 'RESOURCE_EXHAUSTED' } })],
+      'remote:nvidia/parakeet-tdt-0.6b-v3': ['ok'] })
     const out = await runEngineChain(settings(), t.d)
+    expect(out.engine).toEqual(parakeet)
+    expect(t.calls).toEqual(['gemini#1', 'remote:nvidia/parakeet-tdt-0.6b-v3#1'])
+    expect(t.sleeps).toEqual([])
+    expect(out.attempts[0].errorClass).toBe('credentials')
+  })
+  it.each(['ready', 'missing'])('keeps Rec58 retry bounded after 402 and a known-terminal 404 with local engine %s', async localState => {
+    const t = deps({
+      gemini: ['402 prepayment credits are depleted RESOURCE_EXHAUSTED'],
+      'local:nvidia/parakeet-tdt-0.6b-v3': ['ok']
+    }, localState === 'missing' ? { 'local:nvidia/parakeet-tdt-0.6b-v3': 'The selected local Vulkan ASR model is not configured' } : {})
+    const run = t.d.run
+    t.d.run = async (step, attempt) => {
+      if (step === parakeet) {
+        t.calls.push(`remote:nvidia/parakeet-tdt-0.6b-v3#${attempt}`)
+        throw new RemoteWorkerNotFoundError('job', false)
+      }
+      return run(step, attempt)
+    }
+    const operation = runEngineChain(settings(), t.d)
+    if (localState === 'ready') {
+      await expect(operation).resolves.toMatchObject({ engine: local })
+      expect(t.calls.at(-1)).toBe('local:nvidia/parakeet-tdt-0.6b-v3#1')
+    } else {
+      const error = await operation.catch(cause => cause)
+      expect(error).toMatchObject({ automaticRetryAllowed: false })
+      expect(error.message).toContain('cannot find the saved job (HTTP 404)')
+      expect(noEngineCouldTakeJob(error.attempts, true)).toBe(false)
+    }
+    expect(t.calls.slice(0, 2)).toEqual(['gemini#1', 'remote:nvidia/parakeet-tdt-0.6b-v3#1'])
+    expect(t.sleeps).toEqual([])
+  })
+
+  it.each(['unavailable', 'failed'])('retains probe retry prohibition when later fallback is %s', async (fallback) => {
+    const t = deps({}, fallback === 'unavailable'
+      ? { 'remote:nvidia/parakeet-tdt-0.6b-v3': 'host unavailable' } : {})
+    t.d.run = async step => {
+      if (step.provider === 'gemini') throw Object.assign(new Error('probe inconclusive'), { automaticRetryAllowed: false })
+      throw new Error('unrelated fallback failure')
+    }
+    const error = await runEngineChain(settings({ chain: [gemini, parakeet], retryPolicy: {
+      ...DEFAULT_CHAIN_SETTINGS.retryPolicy, retries: {},
+    } }), t.d).catch(error => error)
+    expect(error).toBeInstanceOf(EngineChainExhaustedError)
+    expect(error.automaticRetryAllowed).toBe(false)
+    expect(error.message).toContain('automatic retry disabled')
+    expect(classifyTranscriptionError(error).sameEngineMayRetry).toBe(false)
+  })
+  it('falls back after one inconclusive probe even when same-engine retries are configured', async () => {
+    const t = deps({ 'remote:nvidia/parakeet-tdt-0.6b-v3': ['ok'] })
+    const run = t.d.run
+    t.d.run = async (step, attempt) => {
+      if (step.provider === 'gemini') {
+        t.calls.push(`gemini#${attempt}`)
+        throw Object.assign(new Error('fetch failed'), { automaticRetryAllowed: false })
+      }
+      return run(step, attempt)
+    }
+    const out = await runEngineChain(settings({ retryPolicy: {
+      ...DEFAULT_CHAIN_SETTINGS.retryPolicy, retries: { transient: 3, unknown: 3 },
+    } }), t.d)
+    expect(out.engine).toEqual(parakeet)
+    expect(t.calls).toEqual(['gemini#1', 'remote:nvidia/parakeet-tdt-0.6b-v3#1'])
+    expect(t.sleeps).toEqual([])
+  })
+  it('waits out a 429 when only Gemini is selected', async () => {
+    const t = deps({ gemini: ['429 Rate limit exceeded ... Please retry in 39s', 'ok'] })
+    const out = await runEngineChain(settings({ chain: [gemini] }), t.d)
     expect(out.result).toBe('text from gemini')
     expect(t.calls).toEqual(['gemini#1', 'gemini#2'])
     expect(t.sleeps).toEqual([41])
+  })
+
+  it.each(['429 Rate limit exceeded', '503 Service unavailable'])('leaves Gemini immediately when it returns %s and another engine can run', async failure => {
+    const t = deps({ gemini: [failure], 'remote:nvidia/parakeet-tdt-0.6b-v3': ['ok'] })
+    await expect(runEngineChain(settings(), t.d)).resolves.toMatchObject({ engine: parakeet })
+    expect(t.calls).toEqual(['gemini#1', 'remote:nvidia/parakeet-tdt-0.6b-v3#1'])
+    expect(t.sleeps).toEqual([])
+  })
+
+  it('re-evaluates preferred engines for each recording and returns to the best one when it recovers', async () => {
+    const availability: Record<string, string> = {
+      'remote:nvidia/parakeet-tdt-0.6b-v3': 'host unavailable',
+      'local:nvidia/parakeet-tdt-0.6b-v3': 'GPU unavailable',
+    }
+    const cpu: EngineStep = { provider: 'local', model: 'cpu' }
+    const t = deps({
+      'remote:nvidia/parakeet-tdt-0.6b-v3': ['ok'],
+      'local:nvidia/parakeet-tdt-0.6b-v3': ['ok'],
+      'local:cpu': ['ok'],
+    }, availability)
+    const preferred = settings({ chain: [parakeet, local, cpu] })
+    await expect(runEngineChain(preferred, t.d)).resolves.toMatchObject({ engine: cpu })
+    delete availability['local:nvidia/parakeet-tdt-0.6b-v3']
+    await expect(runEngineChain(preferred, t.d)).resolves.toMatchObject({ engine: local })
+    delete availability['remote:nvidia/parakeet-tdt-0.6b-v3']
+    await expect(runEngineChain(preferred, t.d)).resolves.toMatchObject({ engine: parakeet })
+    expect(t.calls).toEqual(['local:cpu#1', 'local:nvidia/parakeet-tdt-0.6b-v3#1', 'remote:nvidia/parakeet-tdt-0.6b-v3#1'])
   })
 
   it('moves to the gamestation when Gemini answers short, without repeating Gemini (Rec12, 13-oct)', async () => {
@@ -96,7 +213,7 @@ describe('runEngineChain', () => {
   it('stops between attempts when the owner cancels, surfacing the failure it had', async () => {
     let go = true
     const t = deps({ gemini: ['fetch failed', 'ok'] })
-    t.d.sleep = async () => { go = false }
+    t.d.record.mockImplementation(() => { go = false })
     t.d.shouldContinue = () => go
     await expect(runEngineChain(settings(), t.d)).rejects.toThrow('fetch failed')
     expect(t.calls).toEqual(['gemini#1'])

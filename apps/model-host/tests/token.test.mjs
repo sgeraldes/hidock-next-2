@@ -138,10 +138,18 @@ describe('PUT /secrets/hf-token', () => {
     }
   })
 
+  it('rejects plaintext remote setup even for a paired client', async () => {
+    const res = response()
+    await createHandler(deps)(request({ method: 'PUT', url: '/secrets/hf-token', local: false,
+      headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ token: FAKE_TOKEN }) }), res)
+    expect(res.statusCode).toBe(426)
+    expect(setup.report().status).toBe('needs-token')
+  })
+
   it('takes the token from a paired client and starts proving the model', async () => {
     const res = response()
     await createHandler(deps)(
-      request({ method: 'PUT', url: '/secrets/hf-token', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ token: FAKE_TOKEN }), local: false }),
+      request({ method: 'PUT', url: '/secrets/hf-token', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ token: FAKE_TOKEN }), local: false, encrypted: true }),
       res
     )
     expect(res.statusCode).toBe(202)
@@ -153,7 +161,7 @@ describe('PUT /secrets/hf-token', () => {
   it('never takes a token from a stranger', async () => {
     const res = response()
     await createHandler(deps)(
-      request({ method: 'PUT', url: '/secrets/hf-token', body: JSON.stringify({ token: FAKE_TOKEN }), local: false }),
+      request({ method: 'PUT', url: '/secrets/hf-token', body: JSON.stringify({ token: FAKE_TOKEN }), local: false, encrypted: true }),
       res
     )
     expect(res.statusCode).toBe(401)
@@ -164,7 +172,7 @@ describe('PUT /secrets/hf-token', () => {
     for (const [method, url] of [['PUT', '/secrets/hf-token'], ['PUT', '/settings/step-aside'], ['POST', '/pair']]) {
       const res = response()
       await createHandler(deps)(
-        request({ method, url, headers: { authorization: `Bearer ${token}` }, body: '{not json', local: false }),
+        request({ method, url, headers: { authorization: `Bearer ${token}` }, body: '{not json', local: false, encrypted: true }),
         res
       )
       expect(res.statusCode, url).toBe(400)
@@ -174,7 +182,7 @@ describe('PUT /secrets/hf-token', () => {
   it('refuses a body that is not a token', async () => {
     const res = response()
     await createHandler(deps)(
-      request({ method: 'PUT', url: '/secrets/hf-token', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ token: 'not a token' }), local: false }),
+      request({ method: 'PUT', url: '/secrets/hf-token', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ token: 'not a token' }), local: false, encrypted: true }),
       res
     )
     expect(res.statusCode).toBe(400)
@@ -184,7 +192,7 @@ describe('PUT /secrets/hf-token', () => {
     await setup.receiveToken(FAKE_TOKEN)
     await setup.idle()
     const res = response()
-    await createHandler(deps)(request({ url: '/health', headers: { authorization: `Bearer ${token}` }, local: false }), res)
+    await createHandler(deps)(request({ url: '/health', headers: { authorization: `Bearer ${token}` }, local: false, encrypted: true }), res)
     const body = JSON.parse(res.body)
     expect(body.setup).toMatchObject({ status: 'ready', device: 'cuda' })
     expect(res.body).not.toMatch(/hf_abcdefghij/)

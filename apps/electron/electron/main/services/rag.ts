@@ -4,11 +4,14 @@
  */
 
 import { recordRetrievalTrace } from './retrieval-trace-service'
+import { getConfig } from './config'
+import { readProcessingTaskSettings } from '../../../src/shared/processing-task-settings'
 import { contentHash, type TraceCandidate, type TraceEvent } from './retrieval-traces'
 import { getVectorStore, SearchResult } from './vector-store'
 import type { OllamaChatMessage } from './ollama'
 import { getChatLLMService } from './chat-llm'
 import { getEmbeddingsService } from './embeddings'
+import { SearchEmbeddingIndexError } from './search-embedding-policy'
 import {
   buildActionablesContext,
   buildDigestsContext,
@@ -34,6 +37,7 @@ import type { NeighborhoodFactProvenance } from './knowledge-graph-service'
 import * as knowledgeGraph from './knowledge-graph-service'
 import { Result, success, error } from '../types/api'
 import { contextChunksFor } from './rag-settings'
+import { hasEligibleKeywordSources, mergeTranscriptRetrieval, searchTranscriptKeywords, type TranscriptRetrievalResult } from './rag-search-retrieval'
 
 /**
  * One in-memory conversation-history turn. ADV18-1 (round-19): assistant turns
@@ -720,8 +724,14 @@ class RAGService {
       }
     }
 
-    const docCount = vectorStore.getDocumentCount()
-    if (docCount === 0) {
+    const { retrieval, execution } = readProcessingTaskSettings(getConfig().processingTasks, 'search')
+    const keywordAvailable = (retrieval === 'keyword' || retrieval === 'hybrid') && hasEligibleKeywordSources()
+    if (execution && retrieval !== 'keyword' && !keywordAvailable) {
+      const reason = await vectorStore.searchEmbeddingIndexIssue()
+      if (reason) return { ready: false, reason }
+    }
+    const docCount = retrieval === 'keyword' ? 0 : vectorStore.getDocumentCount()
+    if (docCount === 0 && !keywordAvailable) {
       return {
         ready: false,
         reason: 'No meeting transcripts indexed yet. Record some meetings first.'
@@ -847,13 +857,14 @@ class RAGService {
       const temporalRange = resolveTemporalRange(message, now)
       // Settings > Assistant "RAG Context Window" (chat.maxContextChunks); at the
       // default of 10 this is 5, 10 and 16 as before the setting was read.
-      const topK = contextChunksFor(intent)
+      const searchSettings = readProcessingTaskSettings(getConfig().processingTasks, 'search')
+      const topK = searchSettings.results ?? contextChunksFor(intent)
       trace.intent = intent
       trace.temporal_range = temporalRange ? { start: temporalRange.start, end: temporalRange.end } : null
       trace.top_k = topK
 
       // Search for relevant context
-      let searchResults: SearchResult[]
+      let searchResults: TranscriptRetrievalResult[]
       // Distinguish "no matches" from the two SILENT-FAILURE modes (2026-07):
       // 'provider-failure' — the active partition HAS chunks but search returned
       //   [] (the query embedding failed: provider unreachable/misrouted).
@@ -862,6 +873,7 @@ class RAGService {
       let retrievalIssue: 'provider-failure' | 'reindex-pending' | null = null
       // The provider's own words when the query embedding threw, for the answer.
       let retrievalFailureReason: string | null = null
+      let embeddingIndexIssue = false
       // A query embedding that THROWS (27-nov-2026: "Remote semantic model is not
       // ready" while the Model Host had not prepared its embedder) used to fail the
       // whole chat with INTERNAL_ERROR. It is the same provider failure as an empty
@@ -872,25 +884,32 @@ class RAGService {
         } catch (error) {
           // A cancel stays a cancel: nothing else is looked up or generated.
           if (controller.signal.aborted) throw error
-          retrievalIssue = 'provider-failure'
+          embeddingIndexIssue = error instanceof SearchEmbeddingIndexError
+          retrievalIssue = embeddingIndexIssue ? 'reindex-pending' : 'provider-failure'
           const reason = error instanceof Error ? error.message : String(error)
           retrievalFailureReason = reason.replace(/\s+/g, ' ').trim().slice(0, 160) || null
           console.error('[RAG] Query embedding failed; answering without a library lookup:', error)
           return []
         }
       }
-      if (context.meetingId) {
+      if (searchSettings.retrieval === 'keyword') {
+        searchResults = searchTranscriptKeywords(message, context.meetingId ? searchSettings.results ?? 5 : topK * 3, context.meetingId)
+      } else if (context.meetingId) {
         // Search within specific meeting. The re-rank used to be a cosine loop
         // written out here over doc.embedding — a second copy of the store's own
         // cosineSimilarity. Scoring now happens next to the vectors, which is
         // what lets them live outside this process.
         const meetingId = context.meetingId
-        searchResults = await searchOrProviderFailure(() => vectorStore.searchWithinMeeting(meetingId, message, 5))
+        searchResults = await searchOrProviderFailure(() =>
+          searchSettings.retrieval
+            ? vectorStore.searchWithinMeeting(meetingId, message, searchSettings.results ?? 5, false)
+            : vectorStore.searchWithinMeeting(meetingId, message, searchSettings.results ?? 5))
       } else {
         // Global search — over-fetch 3x so the per-recording diversity cap can
         // drop near-duplicate chunks from one dominant meeting without starving
         // the excerpt budget.
-        searchResults = await searchOrProviderFailure(() => vectorStore.search(message, topK * 3))
+        searchResults = await searchOrProviderFailure(() => searchSettings.reranking === 'off'
+          ? vectorStore.search(message, topK * 3, false) : vectorStore.search(message, topK * 3))
         if (searchResults.length === 0 && retrievalIssue === null) {
           const activeProvider = await getEmbeddingsService().activeProviderId()
           trace.embedding_provider = activeProvider
@@ -915,7 +934,16 @@ class RAGService {
         }
       }
 
-      trace.retrieval_issue = retrievalIssue
+      const semanticIssue = retrievalIssue
+      if (searchSettings.retrieval === 'hybrid') {
+        if (controller.signal.aborted) throw new Error('Cancelled')
+        const limit = context.meetingId ? searchSettings.results ?? 5 : topK * 3
+        const keywordResults = searchTranscriptKeywords(message, limit, context.meetingId)
+        searchResults = mergeTranscriptRetrieval(searchResults, keywordResults, limit)
+        if (keywordResults.length && !embeddingIndexIssue) retrievalIssue = null
+      }
+
+      trace.retrieval_issue = semanticIssue
       const firstDoc = searchResults[0]?.document
       trace.embedding_provider = firstDoc?.metadata.embedProvider ?? trace.embedding_provider ?? null
       trace.embedding_dimensions = firstDoc?.metadata.embedDims ?? firstDoc?.embedding?.length ?? null
@@ -1008,19 +1036,20 @@ class RAGService {
       // Per-provider gate (embeddings.RELEVANCE_THRESHOLDS): cosine scales are
       // model-specific — 0.3 is right for Gemini/nomic but drops every Nemotron
       // result (real-corpus top ≈ 0.27).
-      const relevanceThreshold = await getEmbeddingsService().relevanceThreshold()
+      const relevanceThreshold = searchResults.every(result => result.keyword) && searchSettings.retrieval ? 0
+        : await getEmbeddingsService().relevanceThreshold()
 
       // Gate on the RAW score, then TEMPORAL BOOST for ordering only: chunks
       // recorded inside the asked range rank first (age-decay in reverse —
       // Cerebras KB hybrid lesson). A weak out-of-range chunk can never boost
       // its way past the gate.
-      const gated: SearchResult[] = []
+      const gated: TranscriptRetrievalResult[] = []
       for (const result of searchResults) {
-        if (result.score < relevanceThreshold) continue
+        if (!result.keyword && result.score < relevanceThreshold) continue
         const adjusted = inRange(result.document.metadata.timestamp, temporalRange)
           ? result.score * 1.25
           : result.score
-        gated.push({ document: result.document, score: adjusted })
+        gated.push({ ...result, score: adjusted })
         const candidate = vectorCandidates.get(result.document)
         if (candidate) { candidate.adjusted_score = adjusted; candidate.drop_reason = undefined }
       }
@@ -1098,7 +1127,7 @@ class RAGService {
           // capture-backed chunks set captureId; transcript chunks set recordingId.
           captureId: doc.metadata.captureId,
           recordingId: doc.metadata.captureId ? undefined : doc.metadata.recordingId,
-          chunkIndex: doc.metadata.chunkIndex,
+          chunkIndex: result.keyword ? undefined : doc.metadata.chunkIndex,
           source: {
             content: excerpt,
             meetingId: doc.metadata.meetingId,
@@ -1194,7 +1223,7 @@ class RAGService {
       // excerpts carry the surrounding conversation. Read through the SAME
       // eligibility boundary (getChunkNeighbors → filterEligibleDocs); provenance
       // is the parent's recording, already folded into the union above.
-      const neighborProvider = await getEmbeddingsService().activeProviderId()
+      const neighborProvider = searchSettings.retrieval && searchResults.every(result => result.keyword) ? null : await getEmbeddingsService().activeProviderId()
       trace.embedding_provider ??= neighborProvider
       trace.embedding_model = getEmbeddingsService().modelForProvider?.(trace.embedding_provider) ?? null
       let neighborCount = 0
@@ -1312,16 +1341,19 @@ class RAGService {
       // Prepare messages
       const failureCause = retrievalFailureReason ? ` The provider said: "${retrievalFailureReason}".` : ''
       // With other context present the answer must still say the transcript search did not run.
-      const partialNote = retrievalIssue === 'provider-failure'
-        ? `[System note: semantic search over transcripts failed for this question, so NO transcript excerpts were looked up.${failureCause} Answer from the items below and tell the user the transcript search did not run.]\n\n`
+      const embeddingIndexNote = embeddingIndexIssue && retrievalFailureReason
+        ? `[System note: ${retrievalFailureReason} Explain that semantic retrieval was unavailable and identify any keyword evidence used.]\n\n`
         : ''
+      const partialNote = embeddingIndexNote || (retrievalIssue === 'provider-failure'
+        ? `[System note: semantic search over transcripts failed for this question, so NO transcript excerpts were looked up.${failureCause} Answer from the items below and tell the user the transcript search did not run.]\n\n`
+        : '')
       const contextText = hasContent
         ? `${partialNote}Grounded context follows — date grounding, structured meeting intelligence (action items / digests), pinned knowledge base items, graph facts, and relevant transcript excerpts:\n\n${allContextParts.join('\n\n---\n\n')}`
-        : retrievalIssue === 'provider-failure'
+        : embeddingIndexNote || (retrievalIssue === 'provider-failure'
           ? `[System note: semantic search is temporarily unavailable — the embedding provider could not be reached, so NO library lookup was performed for this question.${failureCause} Tell the user retrieval failed and why (suggest checking the embedding provider in Settings, or that the Model Host may still be preparing its model) instead of saying no transcripts exist. Do NOT claim the knowledge base is empty.]`
           : retrievalIssue === 'reindex-pending'
             ? '[System note: the library was embedded with a DIFFERENT embedding provider than the currently active one, and re-indexing for the active provider has not completed. Tell the user answers are temporarily limited while the library re-indexes (progress in Settings → Embeddings) instead of saying no transcripts exist. Do NOT claim the knowledge base is empty.]'
-            : `No relevant meeting transcripts found for this query.\n\n${orchestratedParts.join('\n\n')}`
+            : `No relevant meeting transcripts found for this query.\n\n${orchestratedParts.join('\n\n')}`)
 
       const userMessage = `Context:\n${contextText}\n\nQuestion: ${message}`
 
@@ -1614,7 +1646,9 @@ ${transcript.substring(0, 8000)}`
    * B-EXP-003: Multi-term LIKE search with ranking by match count
    * (FTS5 is NOT available in sql.js WASM, so we use improved multi-term LIKE).
    */
-  async globalSearch(query: string, limit = 5): ReturnType<RAGService['searchGlobally']> {
+  async globalSearch(query: string, requestedLimit = 5): ReturnType<RAGService['searchGlobally']> {
+    const settings = readProcessingTaskSettings(getConfig().processingTasks, 'search')
+    const limit = settings.results ?? requestedLimit
     const started = performance.now()
     const trace: TraceEvent = { trace_id: randomUUID(), consumer: 'explore', route: 'globalSearch', args: { limit },
       started_at: new Date().toISOString(), duration_ms: 0, status: 'error', query, candidates: [] }

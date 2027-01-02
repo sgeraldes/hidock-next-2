@@ -2,14 +2,14 @@
 import { describe, expect, it } from 'vitest'
 // Both sides are the real modules. Nothing below restates a model id: a drift on either side fails here.
 import { REMOTE_ASR_MODELS, REMOTE_ASR_LABELS } from '../../../../src/shared/asr-models'
-import { ASR_MODELS as HOST_ASR_MODELS, ONNX_ASR, PHOTON_ASR, NATIVE_ASR, MOSS_ASR, AUDIO8_ASR }
+import { ASR_MODELS as HOST_ASR_MODELS, ONNX_ASR, PHOTON_ASR, NATIVE_ASR, MOSS_ASR, AUDIO8_ASR, COHERE_V2_ASR, QVAC_ASR }
   from '../../../../../model-host/src/asr-catalog.mjs'
 import { ASR_MODELS as HOST_RUNTIME_ASR_MODELS } from '../../../../../model-host/src/asr.mjs'
 import { AUDIO_MODELS } from '../audio-execution-route'
 
 const client = [...REMOTE_ASR_MODELS] as string[]
 const host = [...HOST_ASR_MODELS] as string[]
-const groups = { ONNX_ASR, PHOTON_ASR, NATIVE_ASR, MOSS_ASR, AUDIO8_ASR } as Record<string, Record<string, unknown>>
+const groups = { ONNX_ASR, PHOTON_ASR, NATIVE_ASR, MOSS_ASR, AUDIO8_ASR, COHERE_V2_ASR, QVAC_ASR } as Record<string, Record<string, unknown>>
 
 describe('ASR catalog parity between the client selector and the model host', () => {
   it('offers the client exactly the engines the host can run', () => {
@@ -39,7 +39,7 @@ describe('ASR catalog parity between the client selector and the model host', ()
     expect(new Set(labels).size).toBe(labels.length)
   })
 
-  it('places every host engine in exactly one runtime group, apart from the two transformers-based engines', () => {
+  it('places every host engine in exactly one runtime group, apart from the two base-runtime engines', () => {
     const grouped = Object.values(groups).flatMap(group => Object.keys(group))
     expect(new Set(grouped).size, 'an engine appears in two runtime groups').toBe(grouped.length)
     expect(grouped.filter(id => !host.includes(id)), 'runtime group entry missing from the catalog set').toEqual([])
@@ -54,7 +54,7 @@ describe('ASR catalog parity between the client selector and the model host', ()
     }
   })
 
-  it('has one Audio8 engine, the only one whose route guard restricts languages', () => {
+  it('lists the Audio8 engine guarded by the route language rule', () => {
     expect(Object.keys(AUDIO8_ASR)).toHaveLength(1)
     expect(client).toContain(Object.keys(AUDIO8_ASR)[0])
   })

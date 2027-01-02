@@ -11,16 +11,25 @@
 
 // @vitest-environment node
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { rmSync, mkdirSync, writeFileSync } from 'fs'
+import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'fs'
+import { app } from 'electron'
+import { buildGraphExtractionPrompt } from '@hidock/knowledge-graph'
+import { PROVIDER_CHECKPOINT_SCHEMA, providerCheckpoints } from '../provider-checkpoints'
+import { getEventBus } from '../event-bus'
+import { MANAGED_CHAT_RESERVE } from '../managed-meeting-context'
 
 // ---------------------------------------------------------------------------
 // Top-level mocks (hoisted before imports)
 // ---------------------------------------------------------------------------
 
-vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0' } }))
+vi.mock('electron', async () => {
+  const [{ mkdtempSync }, { tmpdir }, { join }] = await Promise.all([import('fs'), import('os'), import('path')])
+  const userData = mkdtempSync(join(tmpdir(), 'hidock-kg-profile-'))
+  return { app: { getPath: (key: string) => key === 'userData' ? userData : tmpdir(), getVersion: () => '0.0.0' } }
+})
 
 // Config mock with a known return value; tests can call (getConfig as Mock).mockReturnValue(...)
 vi.mock('../config', () => ({
@@ -41,6 +50,18 @@ vi.mock('@hidock/ai-providers', async (importOriginal) => {
   const mod = await importOriginal<typeof import('@hidock/ai-providers')>()
   return { ...mod, complete: vi.fn() }
 })
+
+const { generateOnHost, readGraphHostCapability } = vi.hoisted(() => ({
+  generateOnHost: vi.fn(),
+  readGraphHostCapability: vi.fn()
+}))
+vi.mock('../brains/model-host-generate-brain', async importOriginal => ({
+  ...await importOriginal<typeof import('../brains/model-host-generate-brain')>(),
+  readRemoteGenerationCapability: readGraphHostCapability,
+  ModelHostGenerateBrain: class {
+    generate = generateOnHost
+  }
+}))
 
 // file-storage — return a fresh temp path for every getDatabasePath() call
 let _dbCounter = 0
@@ -105,6 +126,8 @@ beforeEach(async () => {
   await initializeDatabase()
 })
 
+afterAll(() => rmSync(app.getPath('userData'), { recursive: true, force: true }))
+
 // ---------------------------------------------------------------------------
 // Import the service ONCE (singleton is fine here because each test gets a
 // fresh DB via the file-storage mock returning a new path, and initializeDatabase
@@ -113,6 +136,7 @@ beforeEach(async () => {
 
 import {
   ingestFromDbTranscripts,
+  ingestFromRecording,
   ingestFromFolder,
   getKnowledgeGraphStore,
   queryStats,
@@ -128,6 +152,401 @@ import {
 // ---------------------------------------------------------------------------
 
 describe('knowledge-graph-service', () => {
+  describe('explicit Model Host graph extraction', () => {
+    function configureHost(enabled = true) {
+      generateOnHost.mockReset()
+      readGraphHostCapability.mockResolvedValue({
+        ready: true, model: 'fixture-model', modelVersion: 'fixture-model-v1',
+        maxContextTokens: 8192, maxOutputTokens: 2048
+      })
+      const current = getConfig()
+      vi.mocked(getConfig).mockReturnValue({
+        ...current,
+        brains: {
+          ...current.brains,
+          taskRouting: { graphExtract: 'model-host-generate' },
+          enabled: { ...current.brains?.enabled, 'model-host-generate': enabled },
+          modelHostGeneration: { modelVersion: 'fixture-model-v1' },
+        },
+      })
+    }
+
+    function seed() {
+      dbRun("INSERT INTO recordings (id, filename, date_recorded) VALUES ('host-rec', 'fixture.wav', '2026-06-01')")
+      dbRun("INSERT INTO transcripts (id, recording_id, full_text) VALUES ('host-tx', 'host-rec', 'Alice discussed TypeScript.')")
+    }
+
+    it('restricts directed ingestion to one ID and never falls back when the host is down', async () => {
+      seed()
+      dbRun("INSERT INTO recordings (id, filename, date_recorded) VALUES ('unrelated-rec', 'unrelated.wav', '2026-01-02')")
+      dbRun("INSERT INTO transcripts (id, recording_id, full_text) VALUES ('unrelated-tx', 'unrelated-rec', 'Unrelated synthetic text.')")
+      await expect(ingestFromRecording('host-rec')).rejects.toThrow('Select Paired Model Host')
+      await expect(ingestFromRecording(undefined)).rejects.toThrow('single recording ID')
+      configureHost()
+      const priorCheckpoint = {
+        recording_id: 'host-rec', request_key: 'prior-paid-graph-request', state: 'pending',
+        response_json: null, updated_at: '2026-06-01'
+      }
+      dbRun(PROVIDER_CHECKPOINT_SCHEMA)
+      dbRun('INSERT INTO provider_checkpoints VALUES (?, ?, ?, ?, ?)', Object.values(priorCheckpoint))
+      await expect(ingestFromDbTranscripts()).rejects.toThrow('requires a recording ID')
+      await expect(ingestFromFolder(tmpdir())).rejects.toThrow('requires a recording ID')
+
+      generateOnHost.mockRejectedValueOnce(new Error('Host unavailable'))
+      expect(await ingestFromRecording('host-rec')).toEqual({
+        ingested: 0, skipped: 0, errors: [{ transcriptId: 'host-tx', error: 'Host unavailable' }]
+      })
+      expect(database.queryAll('SELECT transcript_id FROM graph_ingested_transcripts')).toEqual([])
+      expect(complete).not.toHaveBeenCalled()
+
+      generateOnHost.mockResolvedValueOnce(FAKE_JSON)
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 0, skipped: 1, errors: [] })
+      expect(await ingestFromRecording('missing-id')).toEqual({ ingested: 0, skipped: 0, errors: [] })
+      expect(generateOnHost).toHaveBeenCalledTimes(2)
+      for (const [messages] of generateOnHost.mock.calls) {
+        expect(messages[0].content).toContain('Alice discussed TypeScript.')
+        expect(messages[0].content).not.toContain('Unrelated synthetic text.')
+      }
+      expect(complete).not.toHaveBeenCalled()
+      expect(database.queryAll('SELECT transcript_id FROM graph_ingested_transcripts')).toEqual([{ transcript_id: 'host-tx' }])
+      expect(database.queryAll('SELECT DISTINCT recording_id, transcript_id FROM graph_edge_sources')).toEqual([
+        { recording_id: 'host-rec', transcript_id: 'host-tx' }
+      ])
+      expect(database.queryAll('SELECT DISTINCT weight FROM graph_edges')).toEqual([{ weight: 1 }])
+      expect(database.queryAll('SELECT * FROM provider_checkpoints')).toEqual([priorCheckpoint])
+    })
+
+    it('commits source provenance and ingested marker once, including after a failed write', async () => {
+      configureHost()
+      seed()
+      generateOnHost.mockResolvedValue(FAKE_JSON)
+      const store = getKnowledgeGraphStore()
+      dbRun("CREATE TRIGGER fail_host_marker BEFORE INSERT ON graph_ingested_transcripts BEGIN SELECT RAISE(ABORT, 'fixture write failed'); END")
+      expect((await ingestFromRecording('host-rec')).errors).toHaveLength(1)
+      expect(store.db.queryAll('SELECT * FROM graph_edge_sources')).toEqual([])
+      dbRun('DROP TRIGGER fail_host_marker')
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 0, skipped: 1, errors: [] })
+      const sources = store.db.queryAll('SELECT recording_id, transcript_id FROM graph_edge_sources')
+      expect(sources.length).toBeGreaterThan(0)
+      expect(sources).toEqual(sources.map(() => ({ recording_id: 'host-rec', transcript_id: 'host-tx' })))
+      expect(store.db.queryAll('SELECT DISTINCT weight FROM graph_edges')).toEqual([{ weight: 1 }])
+      expect(store.db.queryAll('SELECT transcript_id FROM graph_ingested_transcripts')).toEqual([{ transcript_id: 'host-tx' }])
+      expect(generateOnHost).toHaveBeenCalledTimes(1)
+      expect(generateOnHost).toHaveBeenCalledWith(
+        [{ role: 'user', content: expect.stringContaining('Alice discussed TypeScript.') }],
+        expect.objectContaining({ json: true, shouldGenerate: expect.any(Function) })
+      )
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it('preserves markers, source provenance and provider responses already stored by the legacy route', async () => {
+      dbRun("INSERT INTO recordings (id, filename, date_recorded) VALUES ('prior-rec', 'prior.wav', '2026-01-05')")
+      dbRun("INSERT INTO transcripts (id, recording_id, full_text) VALUES ('prior-tx', 'prior-rec', 'Earlier synthetic transcript.')")
+      expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 1 })
+      const priorGraph = () => ({
+        markers: database.queryAll("SELECT * FROM graph_ingested_transcripts WHERE transcript_id = 'prior-tx'"),
+        sources: database.queryAll("SELECT * FROM graph_edge_sources WHERE recording_id = 'prior-rec' ORDER BY edge_id"),
+        responses: database.queryAll("SELECT * FROM provider_checkpoints WHERE recording_id = 'prior-rec'")
+      })
+      const baseline = priorGraph()
+      expect(baseline.markers).toHaveLength(1)
+      expect(baseline.sources.length).toBeGreaterThan(0)
+      expect(baseline.responses).toHaveLength(1)
+      vi.mocked(complete).mockClear()
+
+      seed()
+      configureHost()
+      generateOnHost.mockResolvedValueOnce(FAKE_JSON)
+      expect(await ingestFromRecording('host-rec')).toMatchObject({ ingested: 1 })
+      expect(await ingestFromRecording('prior-rec')).toMatchObject({ skipped: 1 })
+      expect(priorGraph()).toEqual(baseline)
+      expect(generateOnHost).toHaveBeenCalledTimes(1)
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it('never calls Gemini if disabled, unavailable or malformed, and permits a later retry', async () => {
+      configureHost(false)
+      seed()
+      await expect(ingestFromRecording('host-rec')).rejects.toThrow('Enable and bind')
+      expect(generateOnHost).not.toHaveBeenCalled()
+      configureHost()
+      generateOnHost.mockRejectedValueOnce(new Error('Host unavailable')).mockResolvedValueOnce('{}')
+      expect((await ingestFromRecording('host-rec')).errors[0].error).toBe('Host unavailable')
+      expect((await ingestFromRecording('host-rec')).errors[0].error).toContain('returned no entities')
+      expect(database.queryAll('SELECT transcript_id FROM graph_ingested_transcripts')).toEqual([])
+      expect(database.queryAll("SELECT fingerprint FROM stage_checkpoints WHERE stage = 'graph-extract'")).toEqual([])
+      generateOnHost.mockResolvedValueOnce(JSON.stringify({ topics: ['Sparse subject'] }))
+      expect((await ingestFromRecording('host-rec')).ingested).toBe(1)
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type = 'topic'")).toEqual([{ label: 'Sparse subject' }])
+      expect(generateOnHost).toHaveBeenCalledTimes(3)
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['object', '[]'],
+      ['people', JSON.stringify({ topics: ['Safe subject'], people: [{ name: 'Fixture', skills: [3] }] }),
+        ' expected skills to be omitted or an array of nonempty strings.'],
+      ['people', JSON.stringify({ people: [{ skills: [] }] }), ' expected a nonempty person name.'],
+      ['people', JSON.stringify({ people: { name: 'Fixture' } }), ' expected an array of person objects.'],
+      ['people', JSON.stringify({ people: [42] }), ' expected a person object.'],
+      ['projects', JSON.stringify({ topics: ['Safe subject'], projects: null })],
+      ['action_items', JSON.stringify({ topics: ['Safe subject'], action_items: [{ text: 'Synthetic task', owner: 2 }] })],
+      ['risks', JSON.stringify({ topics: ['Safe subject'], risks: [{ raised_by: 'Fixture' }] })],
+      ['next_steps', JSON.stringify({ topics: ['Safe subject'], next_steps: [' '] })]
+    ])('rejects malformed %s without exposing or publishing a partially valid response', async (field, response, detail = '') => {
+      configureHost()
+      seed()
+      getKnowledgeGraphStore()
+      generateOnHost.mockResolvedValueOnce(response).mockResolvedValueOnce(response)
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 0, skipped: 0, errors: [{
+        transcriptId: 'host-tx', error: `Model Host graph extraction returned an invalid result (${field}).${detail}`
+      }] })
+      expect(database.queryAll('SELECT * FROM graph_nodes')).toEqual([])
+      expect(database.queryAll('SELECT * FROM graph_ingested_transcripts')).toEqual([])
+      expect(database.queryAll("SELECT fingerprint FROM stage_checkpoints WHERE stage = 'graph-extract'")).toEqual([])
+      expect(generateOnHost).toHaveBeenCalledTimes(2)
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it('requests a people-specific correction without publishing the invalid result', async () => {
+      configureHost()
+      seed()
+      generateOnHost.mockResolvedValueOnce(JSON.stringify({
+        topics: ['Unpublished fixture'], people: [{ name: 'Fixture', skills: 'Testing' }]
+      })).mockResolvedValueOnce(JSON.stringify({ people: ['Fixture', { name: 'Reviewer', skills: ['Testing'] }] }))
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+      expect(generateOnHost).toHaveBeenCalledTimes(2)
+      const [[original, originalOptions], [repair, repairOptions]] = generateOnHost.mock.calls
+      expect(repair[0].content).toContain('People: return names as nonempty strings')
+      expect(repair[0].content).toContain('"people": ["string"]')
+      expect(repair[0].content).not.toContain('Unpublished fixture')
+      expect(Buffer.byteLength(JSON.stringify(repair), 'utf8')).toBeLessThanOrEqual(
+        Buffer.byteLength(JSON.stringify(original), 'utf8')
+      )
+      expect(repairOptions).toEqual(originalOptions)
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type = 'topic'")).toEqual([])
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type = 'person' ORDER BY label"))
+        .toEqual([{ label: 'Fixture' }, { label: 'Reviewer' }])
+    })
+
+    it('accepts null optional attribution without a correction call', async () => {
+      configureHost()
+      seed()
+      generateOnHost.mockResolvedValueOnce(JSON.stringify({
+        action_items: [{ text: 'Verify configuration', owner: null }],
+        risks: [{ text: 'Schedule slip', raised_by: null }]
+      }))
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+      expect(generateOnHost).toHaveBeenCalledTimes(1)
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type IN ('risk', 'action_item') ORDER BY label"))
+        .toEqual([{ label: 'Schedule slip' }, { label: 'Verify configuration' }])
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type = 'person'")).toEqual([])
+    })
+
+    it('corrects a rejected fragment once with the same source and caches only the valid answer', async () => {
+      configureHost()
+      seed()
+      readGraphHostCapability.mockResolvedValue({
+        ready: true, model: 'fixture-model', modelVersion: 'fixture-model-v1',
+        maxContextTokens: 2048, maxOutputTokens: 384
+      })
+      const invalid = JSON.stringify({ topics: ['Unpublished fixture'], risks: [{ raised_by: 'Fixture' }] })
+      const corrected = JSON.stringify({ risks: [{ text: 'Schedule slip' }] })
+      generateOnHost.mockResolvedValueOnce(invalid).mockResolvedValueOnce(corrected)
+      getKnowledgeGraphStore()
+      dbRun("CREATE TRIGGER fail_corrected_marker BEFORE INSERT ON graph_ingested_transcripts BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+      expect(await ingestFromRecording('host-rec')).toMatchObject({ ingested: 0, errors: [{ error: 'fixture' }] })
+      expect(generateOnHost).toHaveBeenCalledTimes(2)
+      const [[original, originalOptions], [repair, repairOptions]] = generateOnHost.mock.calls
+      const unchangedPrompt = original[0].content.split('- Use empty arrays')[0]
+      expect(repair).toEqual([{ role: 'user', content: expect.stringContaining(unchangedPrompt) }])
+      expect(repair[0].content).toContain('Correct JSON shape')
+      expect(repair[0].content).toContain('Risks: use objects with nonempty text. Omit unknown raised_by.')
+      expect(repair[0].content).not.toContain('Unpublished fixture')
+      expect(repairOptions).toEqual(originalOptions)
+      expect(Buffer.byteLength(JSON.stringify(repair), 'utf8') + MANAGED_CHAT_RESERVE + repairOptions.maxTokens)
+        .toBeLessThanOrEqual(2048)
+      expect(database.queryAll('SELECT * FROM graph_nodes')).toEqual([])
+      expect(database.queryAll('SELECT * FROM graph_ingested_transcripts')).toEqual([])
+      expect(database.queryAll("SELECT result_json FROM stage_checkpoints WHERE stage = 'graph-extract'"))
+        .toEqual([{ result_json: JSON.stringify(corrected) }])
+      dbRun('DROP TRIGGER fail_corrected_marker')
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+      expect(generateOnHost).toHaveBeenCalledTimes(2)
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type IN ('risk', 'topic')"))
+        .toEqual([{ label: 'Schedule slip' }])
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it('checkpoints a truncated fragment as a split and resumes only its unfinished child', async () => {
+      configureHost()
+      seed()
+      const { ModelHostGenerationError } = await import('../brains/model-host-generate-brain')
+      const source = 'Synthetic source and more details. '.repeat(25)
+      dbRun('UPDATE transcripts SET full_text = ? WHERE id = ?', [source, 'host-tx'])
+      const submitted: string[] = []
+      generateOnHost.mockImplementation(async (messages: Array<{ content: string }>) => {
+        const part = messages[0].content.split('\nTRANSCRIPT:\n')[1].split('\n\nReturn ONLY valid JSON')[0]
+        submitted.push(part)
+        if (submitted.length === 1) throw new ModelHostGenerationError('truncated-json')
+        if (submitted.length === 3) throw new Error('fixture interruption')
+        return JSON.stringify({ topics: [submitted.length === 2 ? 'Left' : 'Right'] })
+      })
+      expect(await ingestFromRecording('host-rec')).toMatchObject({ ingested: 0 })
+      expect(submitted[0]).toBe(source)
+      expect(submitted[1] + submitted[2]).toBe(source)
+      expect(database.queryAll('SELECT * FROM graph_ingested_transcripts')).toEqual([])
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+      expect(submitted.slice(3)).toEqual([submitted[2]])
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type = 'topic' ORDER BY label"))
+        .toEqual([{ label: 'Left' }, { label: 'Right' }])
+      expect(database.queryAll('SELECT * FROM graph_ingested_transcripts')).toHaveLength(1)
+    })
+
+    it('resumes a long managed extraction after 503 and commits the entire graph once', async () => {
+      configureHost()
+      seed()
+      readGraphHostCapability.mockResolvedValue({
+        ready: true, model: 'fixture-model', modelVersion: 'fixture-model-v1',
+        maxContextTokens: 2048, maxOutputTokens: 384
+      })
+      const source = Array.from({ length: 50 }, (_, index) =>
+        `Fragmento sintético ${index}. Alicia habló de la región de 東京 🙂.\r\n`).join('')
+      dbRun('UPDATE transcripts SET full_text = ? WHERE id = ?', [source, 'host-tx'])
+      const submitted: string[] = []
+      let unavailable = true
+      generateOnHost.mockImplementation(async (messages: Array<{ content: string }>, options: { maxTokens: number }) => {
+        expect(options.maxTokens).toBe(384)
+        expect(Buffer.byteLength(JSON.stringify(messages), 'utf8') + MANAGED_CHAT_RESERVE + options.maxTokens)
+          .toBeLessThanOrEqual(2048)
+        const prompt = messages[0].content
+        const part = prompt.split('\nTRANSCRIPT:\n')[1].split('\n\nReturn ONLY valid JSON')[0]
+        submitted.push(part)
+        if (unavailable && submitted.length === 2) throw new Error('Managed generation failed (503); no fallback')
+        const first = part.startsWith('Fragmento sintético 0.')
+        if (submitted.length === 3) return '{}'
+        return JSON.stringify({
+          topics: [first ? 'Shared subject' : 'shared  subject', first ? 'First subject' : 'Later subject'],
+          people: [{ name: first ? 'Alice' : 'alice', skills: [first ? 'Planning' : 'Review'] }]
+        })
+      })
+
+      expect(await ingestFromRecording('host-rec')).toMatchObject({
+        ingested: 0, skipped: 0, errors: [{ transcriptId: 'host-tx', error: expect.stringContaining('503') }]
+      })
+      expect(submitted).toHaveLength(2)
+      for (const table of ['graph_nodes', 'graph_edges', 'graph_edge_sources', 'graph_ingested_transcripts']) {
+        expect(database.queryAll(`SELECT * FROM ${table}`)).toEqual([])
+      }
+      expect(database.queryAll("SELECT fingerprint FROM stage_checkpoints WHERE stage = 'graph-extract'")).toHaveLength(1)
+
+      unavailable = false
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+      expect(submitted[2]).toBe(submitted[1])
+      expect(submitted.slice(2)).not.toContain(submitted[0])
+      expect([submitted[0], ...submitted.slice(2)].join('')).toBe(source)
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type = 'topic' ORDER BY label")).toEqual([
+        { label: 'First subject' }, { label: 'Later subject' }, { label: 'Shared subject' }
+      ])
+      expect(database.queryAll("SELECT label FROM graph_nodes WHERE type = 'skill' ORDER BY label")).toEqual([
+        { label: 'Planning' }, { label: 'Review' }
+      ])
+      expect(database.queryAll('SELECT DISTINCT weight FROM graph_edges')).toEqual([{ weight: 1 }])
+      expect(database.queryAll('SELECT DISTINCT recording_id, transcript_id FROM graph_edge_sources')).toEqual([
+        { recording_id: 'host-rec', transcript_id: 'host-tx' }
+      ])
+      const attempted = submitted.length
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 0, skipped: 1, errors: [] })
+      expect(submitted).toHaveLength(attempted)
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      [{ people: [{ name: 'Alice', skills: [null] }] }, 2],
+      [{ action_items: [{ text: 'Follow up', owner: { name: 'Alice' } }] }, 2],
+      [{ risks: [null] }, 2],
+      [{ topics: [42] }, 2],
+      [{ people: [], topics: [], projects: [], decisions: [], action_items: [], risks: [], next_steps: [] }, 1]
+    ] as const)('rejects malformed or meeting-only extraction: %j', async (overrides, attempts) => {
+      configureHost()
+      seed()
+      const response = JSON.stringify({ ...JSON.parse(FAKE_JSON), ...overrides })
+      for (let i = 0; i < attempts; i++) generateOnHost.mockResolvedValueOnce(response)
+      const rejected = await ingestFromRecording('host-rec')
+      expect(rejected).toMatchObject({ ingested: 0, skipped: 0, errors: [{ transcriptId: 'host-tx' }] })
+      expect(database.queryAll('SELECT * FROM graph_nodes')).toEqual([])
+      expect(database.queryAll('SELECT * FROM graph_ingested_transcripts')).toEqual([])
+      expect(generateOnHost).toHaveBeenCalledTimes(attempts)
+
+      generateOnHost.mockResolvedValueOnce(FAKE_JSON)
+      expect(await ingestFromRecording('host-rec')).toMatchObject({ ingested: 1 })
+      expect(generateOnHost).toHaveBeenCalledTimes(attempts + 1)
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it('only publishes a committed extraction from the current transcript text', async () => {
+      configureHost()
+      seed()
+      const markerAtPublication = vi.fn()
+      const unsubscribe = getEventBus().onDomainEvent('graph:ingested', (event) => {
+        markerAtPublication(event.payload, database.queryAll('SELECT transcript_id FROM graph_ingested_transcripts'))
+      })
+      try {
+        generateOnHost.mockImplementationOnce(async () => {
+          dbRun("UPDATE transcripts SET full_text = 'Replacement synthetic text.' WHERE id = 'host-tx'")
+          return FAKE_JSON
+        })
+        expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 0, skipped: 1, errors: [] })
+        expect(database.queryAll('SELECT * FROM graph_nodes')).toEqual([])
+        expect(database.queryAll('SELECT * FROM graph_ingested_transcripts')).toEqual([])
+        expect(markerAtPublication).not.toHaveBeenCalled()
+
+        generateOnHost.mockResolvedValueOnce(JSON.stringify({ ...JSON.parse(FAKE_JSON), topics: ['Replacement'] }))
+        expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 1, skipped: 0, errors: [] })
+        expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 0, skipped: 1, errors: [] })
+        expect(generateOnHost).toHaveBeenCalledTimes(2)
+        expect(generateOnHost.mock.calls[1]?.[0][0].content).toContain('Replacement synthetic text.')
+        expect(markerAtPublication).toHaveBeenCalledExactlyOnceWith({ ingested: 1 }, [{ transcript_id: 'host-tx' }])
+        expect(complete).not.toHaveBeenCalled()
+      } finally {
+        unsubscribe()
+      }
+    })
+
+    it('rechecks source eligibility after generation and never commits an excluded result', async () => {
+      configureHost()
+      seed()
+      generateOnHost.mockImplementationOnce(async () => {
+        dbRun("UPDATE recordings SET personal = 1 WHERE id = 'host-rec'")
+        return FAKE_JSON
+      })
+      expect(await ingestFromRecording('host-rec')).toEqual({ ingested: 0, skipped: 1, errors: [] })
+      expect(database.queryAll('SELECT transcript_id FROM graph_ingested_transcripts')).toEqual([])
+      expect(database.queryAll('SELECT recording_id FROM graph_edge_sources')).toEqual([])
+      expect(complete).not.toHaveBeenCalled()
+    })
+
+    it.each(['cleared', 'bound model changed'])('discards an in-flight result when selection is %s', async (change) => {
+      const legacy = getConfig()
+      configureHost()
+      const selected = getConfig()
+      seed()
+      generateOnHost.mockImplementationOnce(async () => {
+        const nextConfig = change === 'cleared' ? legacy : {
+          ...selected,
+          brains: { ...selected.brains, modelHostGeneration: { modelVersion: 'fixture-model-v2' } }
+        }
+        vi.mocked(getConfig).mockReturnValue(nextConfig)
+        return FAKE_JSON
+      })
+      expect((await ingestFromRecording('host-rec')).errors).toHaveLength(1)
+      expect(database.queryAll('SELECT transcript_id FROM graph_ingested_transcripts')).toEqual([])
+      expect(complete).not.toHaveBeenCalled()
+    })
+  })
+
   it('shares in-flight claims and rechecks fresh markers across overlapping snapshots', async () => {
     for (const id of ['overlap-a', 'overlap-b']) {
       dbRun('INSERT INTO recordings (id, filename, date_recorded) VALUES (?, ?, ?)', [id, `${id}.hda`, '2026-01-01'])
@@ -148,18 +567,114 @@ describe('knowledge-graph-service', () => {
     expect(first.ingested + fast.ingested).toBe(2)
     expect(complete).toHaveBeenCalledTimes(2)
   })
-  it('releases a failed in-flight claim so a later pass reaches the row again', async () => {
+  it('returns the pending cloud status without recording another failure or preventing unrelated ingestion', async () => {
     dbRun('INSERT INTO recordings (id, filename, date_recorded) VALUES (?, ?, ?)', ['retry-claim', 'retry.hda', '2026-01-01'])
     dbRun('INSERT INTO transcripts (id, recording_id, full_text) VALUES (?, ?, ?)', ['retry-claim-t', 'retry-claim', 'Alice discussed TypeScript.'])
     vi.mocked(complete).mockRejectedValueOnce(new Error('provider unavailable'))
     expect((await ingestFromDbTranscripts()).errors).toHaveLength(1)
-    // Not skipped as still claimed: the row is tried again. The provider
-    // checkpoint then refuses an automatic resend of a request whose outcome is
-    // unknown (main's checkpoint rule), so it is an error, never a silent skip.
-    const second = await ingestFromDbTranscripts()
-    expect(second.skipped).toBe(0)
-    expect(second.errors).toEqual([expect.objectContaining({ transcriptId: 'retry-claim-t', error: expect.stringContaining('Provider checkpoint pending') })])
+    const runsForBlockedRecording = () => database.queryAll(
+      "SELECT id, status FROM processing_runs WHERE recording_id = 'retry-claim' AND stage = 'graph-sync'"
+    )
+    const originalRuns = runsForBlockedRecording()
+    expect(originalRuns).toEqual([expect.objectContaining({ status: 'failed' })])
+
+    dbRun("INSERT INTO recordings (id, filename, date_recorded) VALUES ('other', 'other.hda', '2026-01-02')")
+    dbRun("INSERT INTO transcripts (id, recording_id, full_text) VALUES ('other-t', 'other', 'A new meeting.')")
+    const result = await ingestFromDbTranscripts()
+    expect(result.ingested).toBe(1)
+    expect(result.errors).toEqual([{
+      transcriptId: 'retry-claim-t',
+      error: expect.stringContaining('explicit new transcription required')
+    }])
+    expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 0, errors: result.errors })
+    expect(runsForBlockedRecording()).toEqual(originalRuns)
+    expect(complete).toHaveBeenCalledTimes(2)
+    expect(database.queryAll('SELECT transcript_id FROM graph_ingested_transcripts')).toEqual([
+      { transcript_id: 'other-t' }
+    ])
   })
+
+  it('holds new Google graph calls after a 402, replays a paid response and admits a replacement key', async () => {
+    const config = getConfig()
+    const refusedKey = 'synthetic-graph-billing-key'
+    const replacementKey = 'synthetic-graph-replacement-key'
+    function useKey(geminiApiKey: string) {
+      vi.mocked(getConfig).mockReturnValue({ ...config, transcription: { ...config.transcription, geminiApiKey } })
+    }
+    useKey(refusedKey)
+    const date = '2026-01-01'
+    const transcript = 'Team discussed a release.'
+    function addRecording(id: string) {
+      dbRun('INSERT INTO recordings (id, filename, date_recorded) VALUES (?, ?, ?)', [id, `${id}.hda`, date])
+      dbRun('INSERT INTO transcripts (id, recording_id, full_text) VALUES (?, ?, ?)', [`${id}-t`, id, transcript])
+    }
+    addRecording('billing')
+    vi.mocked(complete).mockRejectedValueOnce(Object.assign(new Error(`Rejected key ${refusedKey}`), { statusCode: 402 }))
+    const first = await ingestFromDbTranscripts()
+    expect(first).toMatchObject({ ingested: 0, errors: [{ transcriptId: 'billing-t',
+      error: expect.stringMatching(/HTTP 402.*Restore Google API credit or update the Gemini API key/) }] })
+    expect(database.queryAll("SELECT state FROM provider_checkpoints WHERE recording_id = 'billing'")).toEqual([])
+
+    const ledger = readFileSync(join(app.getPath('userData'), 'graph-credential-refusals.json'), 'utf8')
+    expect(ledger).not.toContain(refusedKey)
+    expect(ledger).toContain('HTTP 402 Payment Required')
+    const folder = join(app.getPath('userData'), 'graph-inputs')
+    mkdirSync(folder)
+    writeFileSync(join(folder, 'notes.txt'), transcript)
+    expect(await ingestFromFolder(folder)).toMatchObject({ ingested: 0, errors: [{ transcriptId: 'notes.txt',
+      error: first.errors[0].error }] })
+    addRecording('paid')
+    const prompt = buildGraphExtractionPrompt(transcript, { meetingId: 'paid', date })
+    const paidKey = JSON.stringify(['graph-extract-v1', 'google', config.chat.geminiModel, prompt])
+    await providerCheckpoints('paid').execute(paidKey, async () => FAKE_JSON)
+    expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 1, errors: first.errors })
+    expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 0, errors: first.errors })
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(database.queryAll("SELECT status FROM processing_runs WHERE recording_id = 'billing' AND stage = 'graph-sync'"))
+      .toEqual([{ status: 'failed' }])
+
+    useKey(replacementKey)
+    expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 1, errors: [] })
+    expect(complete).toHaveBeenCalledTimes(2)
+    expect(complete).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ apiKey: replacementKey }))
+  })
+
+  it('keeps a Google rate limit separate from the billing refusal', async () => {
+    dbRun("INSERT INTO recordings (id, filename, date_recorded) VALUES ('rate', 'rate.hda', '2026-01-01')")
+    dbRun("INSERT INTO transcripts (id, recording_id, full_text) VALUES ('rate-t', 'rate', 'Release discussion.')")
+    vi.mocked(complete).mockRejectedValueOnce(Object.assign(new Error('Too Many Requests'), { status: 429 }))
+    expect((await ingestFromDbTranscripts()).errors).toEqual([{ transcriptId: 'rate-t', error: 'Too Many Requests' }])
+    expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 1, errors: [] })
+    expect(complete).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['transcript', 'configured model', 'prompt date'])(
+    'admits a new cloud request after changing the %s without clearing the old checkpoint',
+    async change => {
+      dbRun("INSERT INTO recordings (id, filename, date_recorded) VALUES ('updated', 'updated.hda', '2026-01-01')")
+      dbRun("INSERT INTO transcripts (id, recording_id, full_text) VALUES ('updated-t', 'updated', 'Original text.')")
+      vi.mocked(complete).mockRejectedValueOnce(new Error('provider unavailable'))
+      expect((await ingestFromDbTranscripts()).errors).toHaveLength(1)
+      const original = database.queryOne(
+        "SELECT request_key, state FROM provider_checkpoints WHERE recording_id = 'updated'"
+      )
+      expect(original).toMatchObject({ state: 'pending' })
+
+      if (change === 'transcript') {
+        dbRun("UPDATE transcripts SET full_text = 'Revised text.' WHERE id = 'updated-t'")
+      } else if (change === 'configured model') {
+        const config = getConfig()
+        vi.mocked(getConfig).mockReturnValue({ ...config, chat: { ...config.chat, geminiModel: 'alternate-model' } })
+      } else {
+        dbRun("UPDATE recordings SET date_recorded = '2026-01-02' WHERE id = 'updated'")
+      }
+
+      expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 1, errors: [] })
+      expect(complete).toHaveBeenCalledTimes(2)
+      expect(database.queryAll("SELECT request_key, state FROM provider_checkpoints WHERE recording_id = 'updated'"))
+        .toEqual(expect.arrayContaining([original, expect.objectContaining({ state: 'received' })]))
+    }
+  )
 
   it('filters incremental candidates in SQL and reads text only for extraction', async () => {
     getKnowledgeGraphStore()
@@ -202,6 +717,19 @@ describe('knowledge-graph-service', () => {
   // ingestFromDbTranscripts()
   // =========================================================================
   describe('ingestFromDbTranscripts()', () => {
+    it('writes only the selected graph categories and rejects names absent from the source', async () => {
+      vi.mocked(getConfig).mockReturnValue({ ...getConfig(), processingTasks: {
+        graph: { entities: 'people-projects', evidence: 'quotes' }
+      } })
+      dbRun("INSERT INTO recordings (id, filename, date_recorded) VALUES ('graph-output', 'fixture.wav', '2026-06-01')")
+      dbRun("INSERT INTO transcripts (id, recording_id, full_text) VALUES ('graph-output-tx', 'graph-output', 'Alice discussed Project Alpha.')")
+      expect(await ingestFromDbTranscripts()).toMatchObject({ ingested: 1, errors: [] })
+      expect(complete).toHaveBeenCalledWith(expect.stringContaining('Return people and projects only'), expect.anything())
+      const store = getKnowledgeGraphStore()
+      expect(store.findNodes({ type: 'person' }).map(node => node.label)).toEqual(['Alice'])
+      expect(store.findNodes({ type: 'topic' })).toEqual([])
+    })
+
     it('ingests a transcript and creates graph nodes', async () => {
       dbRun(`INSERT OR IGNORE INTO recordings (id, filename, date_recorded, meeting_id) VALUES (?, ?, ?, ?)`,
         ['rec-1', 'test.hda', '2026-06-01', null])

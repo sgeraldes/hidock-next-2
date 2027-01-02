@@ -11,13 +11,14 @@ import { REMOTE_ASR_MODELS } from '../../../src/shared/asr-models'
  * fall back to the local worker lives.
  */
 
-import { ipcMain } from 'electron'
+import { dialog, ipcMain } from 'electron'
 import { z } from 'zod'
 import {
   checkModelHost,
-  pairWithModelHost,
+  pairWithModelHost, revokeOwnPairing,
   resetModelHostHealthCache,
   sendHfTokenToModelHost,
+  manageModelHost,
   setModelHostStepAside,
   getModelHostDiagnostics,
   repairModelHostRuntime,
@@ -29,13 +30,17 @@ import {
   type ModelHostDecisionRequest,
   type ModelHostSettings,
 } from '../services/model-host-client'
-import { getConfig, saveConfig } from '../services/config'
+import { getConfig, replaceConfigSection, saveConfig } from '../services/config'
+import { ModelHostGenerateBrain, readAvailableGenerationProfiles, readVerifiedGenerationProfiles } from '../services/brains/model-host-generate-brain'
+import { generationTaskIntent } from '../services/generation-task-policy'
+import { resolveGenerationTaskSelection } from '../services/generation-task-route'
+import {
+  GENERATION_PROFILES, GENERATION_TASKS, preferredGenerationBinding, sameGenerationBinding,
+  type GenerationBinding, type GenerationProfilesState, type GenerationTask
+} from '../../../src/shared/generation-profiles'
 import { resolveSpeakerEngine } from '../services/speaker-engines'
 import type {
-  ModelHostHealthReport,
-  ModelHostSetupReport,
   ModelHostStatus,
-  ModelHostStepAside,
 } from '../../../src/shared/model-host-status'
 
 const AddressSchema = z.object({
@@ -60,62 +65,74 @@ const DecisionSchema = z.object({
   ),
 })
 
-function stepAsideFromConfig(): ModelHostStepAside {
-  return getConfig().transcription.modelHostStepAside ?? 'games'
-}
-
-/**
- * Give a freshly paired host what it needs. Pairing already succeeded, so a
- * failure here is a warning to show, not a reason to undo the pairing: Check
- * sends it again.
- */
-async function provision(settings: ModelHostSettings): Promise<{ setup?: ModelHostSetupReport; warning?: string }> {
-  const config = getConfig().transcription
-  const warnings: string[] = []
-  let setup: ModelHostSetupReport | undefined
-  if (config.localAsrHfToken) {
-    try {
-      setup = await sendHfTokenToModelHost(settings, config.localAsrHfToken)
-    } catch (error) {
-      warnings.push(`The host did not take the Hugging Face token: ${(error as Error).message}`)
-    }
-  } else {
-    warnings.push('This computer has no Hugging Face token to give the host. Add it in Settings > Secrets, then press Check.')
-  }
-  try {
-    await setModelHostStepAside(settings, stepAsideFromConfig())
-  } catch (error) {
-    warnings.push(`The host did not take when to step aside: ${(error as Error).message}`)
-  }
-  return { ...(setup ? { setup } : {}), ...(warnings.length ? { warning: warnings.join(' ') } : {}) }
-}
-
-/** On Check: a paired host still waiting for the token gets it, and a stale step-aside is corrected. */
-async function topUp(settings: ModelHostSettings, health: ModelHostHealthReport): Promise<boolean> {
-  const config = getConfig().transcription
-  let changed = false
-  const waiting = health.setup?.status === 'needs-token' || health.setup?.status === 'failed'
-  if (waiting && config.localAsrHfToken) {
-    try {
-      await sendHfTokenToModelHost(settings, config.localAsrHfToken)
-      changed = true
-    } catch {
-      // The status line says what the host is waiting for.
-    }
-  }
-  const wanted = stepAsideFromConfig()
-  if (health.stepAside && health.stepAside !== wanted) {
-    try {
-      await setModelHostStepAside(settings, wanted)
-      changed = true
-    } catch {
-      // Sent again on the next Check.
-    }
-  }
-  return changed
-}
+let generationProfileWrites = Promise.resolve()
 
 export function registerModelHostHandlers(): void {
+  ipcMain.handle('model-host:generation-profiles', async (): Promise<GenerationProfilesState> => {
+    const target = getConfig().transcription
+    const reported = await readVerifiedGenerationProfiles().catch(() => ({}))
+    const config = getConfig()
+    const current = config.transcription
+    const offers: NonNullable<GenerationProfilesState['offers']> = target.modelHostUrl === current.modelHostUrl && target.modelHostToken === current.modelHostToken &&
+      target.modelHostCertificatePem === current.modelHostCertificatePem ? reported : {}
+    const available = Object.fromEntries(Object.values(offers).map(offer => [
+      offer.profile, { profile: offer.profile, model: offer.model, modelVersion: offer.modelVersion },
+    ]))
+    const preferred: GenerationProfilesState['preferred'] = {}
+    const blocked: GenerationProfilesState['blocked'] = {}
+    for (const task of Object.keys(GENERATION_TASKS) as GenerationTask[]) {
+      const intent = generationTaskIntent(config, task)
+      if (intent.kind === 'blocked') blocked[task] = intent.reason
+      if (intent.kind === 'preference') {
+        preferred[task] = { preference: intent.preference, binding: preferredGenerationBinding(task, intent.preference, offers, intent.limits) }
+      }
+    }
+    return { available, offers, selections: { ...config.generationProfiles }, preferred, blocked }
+  })
+  ipcMain.handle('model-host:test-generation', async (_event, raw: unknown) => {
+    if (typeof raw !== 'string' || !Object.hasOwn(GENERATION_TASKS, raw)) throw new Error('Unknown generation task')
+    const task = raw as GenerationTask
+    const selection = await resolveGenerationTaskSelection(task)
+    if (!selection) throw new Error('Choose a remote model or a remote execution preference first.')
+    const { binding } = selection
+    const started = Date.now()
+    const reply = await new ModelHostGenerateBrain().generate([{ role: 'user', content: 'Reply with OK.' }], {
+      generationSelection: selection, maxTokens: 64,
+    })
+    if (!reply) throw new Error('No response from the paired computer.')
+    return { model: binding.model, durationMs: Date.now() - started }
+  })
+  ipcMain.handle('model-host:set-generation-profile', async (_event, raw: unknown) => {
+    const args = z.object({
+      task: z.custom<GenerationTask>(value => typeof value === 'string' && Object.hasOwn(GENERATION_TASKS, value)),
+      binding: z.object({
+        profile: z.enum(['speed', 'precision']), model: z.string(), modelVersion: z.string()
+      }).nullable()
+    }).parse(raw)
+    const save = generationProfileWrites.then(async () => {
+      let choice: GenerationBinding | undefined
+      if (args.binding) {
+        const before = getConfig().transcription
+        const available = await readAvailableGenerationProfiles()
+        const after = getConfig().transcription
+        if (before.modelHostUrl !== after.modelHostUrl || before.modelHostToken !== after.modelHostToken ||
+            before.modelHostCertificatePem !== after.modelHostCertificatePem) {
+          throw new Error('The paired computer changed. Refresh and select the model again.')
+        }
+        choice = available[args.binding.profile]
+        if (!choice || !sameGenerationBinding(choice, args.binding)) {
+          throw new Error(`${GENERATION_PROFILES[args.binding.profile]} changed or is unavailable. Refresh and select it again.`)
+        }
+      }
+      const selections = { ...getConfig().generationProfiles }
+      if (choice) selections[args.task] = choice
+      else delete selections[args.task]
+      await replaceConfigSection('generationProfiles', selections)
+    })
+    generationProfileWrites = save.catch(() => {})
+    await save
+    return { success: true }
+  })
   ipcMain.handle('model-host:telemetry', async () => {
     const telemetry = await import('../services/pipeline-telemetry')
     telemetry.startPipelineMonitor()
@@ -125,13 +142,23 @@ export function registerModelHostHandlers(): void {
     const parsed = AddressSchema.safeParse(raw)
     if (!parsed.success) return { success: false, error: 'Enter the host address.' }
     const config = getConfig().transcription
-    const settings = { url: parsed.data.url, token: config.modelHostToken || '' }
+    // Checking a draft address must not forward the previous computer's pairing token.
+    const previousAddress = config.modelHostUrl?.trim().replace(/\/+$/, '')
+    const checkedAddress = parsed.data.url.trim().replace(/\/+$/, '')
+    const settings = {
+      url: parsed.data.url,
+      token: checkedAddress === previousAddress ? config.modelHostToken || '' : '',
+    }
     let health = await checkModelHost(settings, fetch, { forceRefresh: true })
     if (!health) {
       return { success: false, error: 'No host answered at that address.' }
     }
-    if (settings.token && (await topUp(settings, health))) {
-      health = (await checkModelHost(settings, fetch, { forceRefresh: true })) ?? health
+    const stepAside = config.modelHostStepAside
+    if (settings.token && stepAside && health.stepAside && health.stepAside !== stepAside) {
+      try {
+        await setModelHostStepAside(settings, stepAside)
+        health = (await checkModelHost(settings, fetch, { forceRefresh: true })) ?? health
+      } catch { /* The saved availability preference can be sent after reconnection. */ }
     }
     return { success: true, health }
   })
@@ -184,14 +211,21 @@ export function registerModelHostHandlers(): void {
       await saveConfig({
         transcription: { modelHostUrl: parsed.data.url, modelHostToken: token },
       } as Parameters<typeof saveConfig>[0])
-      const provisioned = await provision({ url: parsed.data.url, token })
-      return { success: true, ...provisioned }
+      const stepAside = getConfig().transcription.modelHostStepAside
+      if (stepAside) {
+        try {
+          await setModelHostStepAside({ url: parsed.data.url, token }, stepAside)
+        } catch (error) {
+          return { success: true, warning: `The host did not confirm its availability policy: ${(error as Error).message}` }
+        }
+      }
+      return { success: true }
     } catch (error) {
       return { success: false, error: (error as Error).message }
     }
   })
 
-  // The one setting for the gamestation. Saved here first; the host gets it now
+  // The availability preference for the gamestation. Saved here first; the host gets it now
   // if it answers, and on the next Check or pairing if it does not.
   ipcMain.handle('model-host:set-step-aside', async (_event, raw: unknown) => {
     const parsed = StepAsideSchema.safeParse(raw)
@@ -219,6 +253,53 @@ export function registerModelHostHandlers(): void {
   }
   const notPaired = { success: false, error: 'This computer is not paired with a model host.' }
 
+  ipcMain.handle('model-host:manage', async (_event, raw: unknown) => {
+    const schema = z.union([
+      z.object({ action: z.enum(['pause-admission', 'resume-admission']) }).strict(),
+      z.object({ backend: z.enum(['automatic', 'cpu', 'cuda', 'vulkan']).optional(),
+        cpuPercent: z.number().int().min(1).max(100).optional(),
+        minCudaFreeMiB: z.number().int().nonnegative().optional(),
+        temporaryAudio: z.enum(['erase', 'recover-interrupted']).optional(),
+      }).strict().refine(value => Object.keys(value).length > 0),
+      z.undefined(),
+    ])
+    const parsed = schema.safeParse(raw)
+    if (!parsed.success) return { success: false, error: 'Choose a valid host control.' }
+    const settings = pairedSettings()
+    if (!settings) return notPaired
+    try {
+      return { success: true, report: await manageModelHost(settings, parsed.data) }
+    } catch (error) {
+      return { success: false, error: (error as Error).message }
+    }
+  })
+
+  ipcMain.handle('model-host:grant-hf-access', async () => {
+    const settings = pairedSettings()
+    if (!settings) return notPaired
+    const credential = getConfig().transcription.localAsrHfToken
+    if (!credential) return { success: false, error: 'Add a Hugging Face token in Settings > Secrets first.' }
+    try {
+      return { success: true, setup: await sendHfTokenToModelHost(settings, credential) }
+    } catch (error) {
+      return { success: false, error: (error as Error).message }
+    }
+  })
+
+  ipcMain.handle('model-host:test-stereo', async () => {
+    const settings = pairedSettings()
+    if (!settings) return notPaired
+    try {
+      const { checkHostStereo } = await import('../services/model-host-stereo-check')
+      const silero = getConfig().processingTasks?.voiceDetection?.detector === 'silero'
+      await checkHostStereo(settings, silero, getConfig().processingTasks?.voiceDetection?.sensitivity)
+      if (silero) return { success: true, detector: 'Silero 6.2' }
+      return { success: true }
+    } catch (error) {
+      return { success: false, error: (error as Error).message }
+    }
+  })
+
   ipcMain.handle('model-host:diagnostics', async () => {
     const settings = pairedSettings()
     if (!settings) return notPaired
@@ -239,13 +320,26 @@ export function registerModelHostHandlers(): void {
     }
   })
 
-  ipcMain.handle('model-host:update', async (_event, raw: unknown) => {
-    const parsed = z.object({ path: z.string().min(1).max(4096) }).safeParse(raw)
-    if (!parsed.success) return { success: false, error: 'Choose the installer to send.' }
+  ipcMain.handle('model-host:update', async () => {
     const settings = pairedSettings()
     if (!settings) return notPaired
     try {
-      await sendModelHostUpdate(settings, parsed.data.path)
+      const picked = await dialog.showOpenDialog({
+        title: 'Choose a trusted service installer',
+        properties: ['openFile'], filters: [{ name: 'Windows installer', extensions: ['exe'] }]
+      })
+      const cancelled = { success: false, error: 'Update cancelled. Nothing was sent.' }
+      if (picked.canceled || !picked.filePaths[0]) return cancelled
+      const confirmation = await dialog.showMessageBox({
+        type: 'warning', buttons: ['Cancel', 'Send and install'], defaultId: 0, cancelId: 0,
+        message: `Update the service on ${settings.url}?`,
+        detail: `${picked.filePaths[0]}
+Only continue if you trust this installer. The remote service will restart.`
+      })
+      if (confirmation.response !== 1) return cancelled
+      const current = pairedSettings()
+      if (current?.url !== settings.url || current.token !== settings.token) return notPaired
+      await sendModelHostUpdate(settings, picked.filePaths[0])
       return { success: true }
     } catch (error) {
       return { success: false, error: (error as Error).message }
@@ -293,12 +387,16 @@ export function registerModelHostHandlers(): void {
   ipcMain.handle('model-host:forget', async () => {
     resetModelHostHealthCache()
     try {
+      const settings = pairedSettings()
+      const revoked = settings ? await revokeOwnPairing(settings) : undefined
+      const current = pairedSettings()
+      if (current?.url !== settings?.url || current?.token !== settings?.token) return { success: false }
       // Empty, not undefined: saveConfig deep-merges and drops undefined, so
       // undefined would leave the old address in place and look like a no-op.
       await saveConfig({
-        transcription: { modelHostUrl: '', modelHostToken: '' },
+        transcription: { modelHostUrl: '', modelHostToken: '', modelHostCertificatePem: '' },
       } as Parameters<typeof saveConfig>[0])
-      return { success: true }
+      return { success: true, revoked }
     } catch (error) {
       // Saying "forgotten" while the token is still on disk is the one answer
       // this must never give.

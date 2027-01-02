@@ -96,6 +96,7 @@ export class OllamaBrain implements AIBrain {
       systemPrompt: opts.systemPrompt,
       temperature: opts.temperature,
       maxTokens: opts.maxTokens,
+      responseSchema: opts.responseSchema,
       signal: opts.signal,
       model: opts.model,
       onUsage: (u) => Object.assign(usage, u)

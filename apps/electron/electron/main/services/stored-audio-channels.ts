@@ -6,6 +6,9 @@ import { createHash } from 'crypto'
 import { availableParallelism, freemem, tmpdir } from 'os'
 import { join } from 'path'
 import ffmpegPath from 'ffmpeg-static'
+import { withAudioPrefixInput } from './audio-decoder-input'
+import { AudioNullSignal } from './audio-null-signal'
+import { NATIVE_MARKER_TRAILER_MAX_BYTES, parseNativeMarkerTail } from './native-marker-trailer'
 import type {
   RecordedAudioLayout,
   RecordedAudioChannel,
@@ -24,7 +27,7 @@ p=subprocess.Popen(sys.argv[2:],stdin=subprocess.DEVNULL)
 sys.exit(p.wait())`
 
 /** Policy is applied to the supervisor before FFmpeg exists; children inherit the Job. */
-async function runAudioTool(args: string[], signal?: AbortSignal): Promise<{ stderr: string; code: number | null }> {
+async function runAudioTool(args: string[], signal?: AbortSignal, pcm?: AudioNullSignal): Promise<{ stderr: string; code: number | null }> {
   if (!ffmpegPath) throw new Error('Bundled audio decoder unavailable')
   if (signal?.aborted) throw new Error('Audio preparation cancelled')
   if (freemem() < 2 * 1024 ** 3) throw new Error('Audio preparation requires 2 GiB free memory; no fallback started')
@@ -53,7 +56,7 @@ async function runAudioTool(args: string[], signal?: AbortSignal): Promise<{ std
       ],
       {
         windowsHide: true,
-        stdio: ['ignore', 'ignore', 'pipe'],
+        stdio: ['ignore', pcm ? 'pipe' : 'ignore', 'pipe'],
         env: {
           ...process.env,
           PYTHONIOENCODING: 'utf-8',
@@ -73,6 +76,10 @@ async function runAudioTool(args: string[], signal?: AbortSignal): Promise<{ std
     const cancel = () => stop('Audio preparation cancelled')
     const timer = setTimeout(() => stop('Audio preparation exceeded 180 seconds'), 180000)
     signal?.addEventListener('abort', cancel, { once: true })
+    if (pcm) {
+      child.stdout!.on('data', (chunk: Buffer) => pcm.write(chunk))
+      child.stdout!.on('error', () => stop('Audio level stream failed'))
+    }
     child.stderr!.on('data', (data) => {
       if (stderr.length + data.length > 65536) {
         stop('Audio decoder diagnostics exceeded limit')
@@ -194,16 +201,70 @@ async function sourcePayload(
     await file.close()
   }
 }
+/** Header and marker-trailer read only. Legacy normalization stays on the existing path. */
+export async function remotePreflightContainer(path: string, signal?: AbortSignal): Promise<RecordedAudioLayout['container'] | null> {
+  signal?.throwIfAborted()
+  const { container } = await sourcePayload(path)
+  if (container === 'riff-mpeg' || container === 'mp4' || container === 'webm') return null
+  return withAudioPrefixInput(path, async input => input === path ? container : null, {
+    checkContinue: () => signal?.throwIfAborted()
+  })
+}
+
+// Some legacy imports wrapped the entire device MP3 (including its empty
+// marker table) in a synthetic 44-byte PCM header. Only accept this exact
+// variant after checking every fixed-rate frame. Keep WAV validation strict.
+async function legacyMpegLength(path: string, length: number, signal?: AbortSignal) {
+  const frameSize = 288
+  const bytes = length - 12
+  if (bytes < frameSize * 2 || bytes % frameSize !== 0) return null
+  const file = await open(path, 'r')
+  try {
+    const size = (await file.stat()).size
+    if (size !== 44 + length) return null
+    const head = Buffer.alloc(44)
+    if ((await file.read(head, 0, 44, 0)).bytesRead !== 44 ||
+        head.readUInt32LE(4) !== size - 8 || head.readUInt32LE(40) !== length ||
+        head.subarray(12, 36).toString('hex') !== '666d74201000000001000100803e0000007d000002001000') return null
+    const tail = Buffer.alloc(NATIVE_MARKER_TRAILER_MAX_BYTES)
+    if ((await file.read(tail, 0, tail.length, size - tail.length)).bytesRead !== tail.length) return null
+    const marker = parseNativeMarkerTail(tail, size)
+    if (!marker.present || marker.timestampsMs.length || marker.audioPrefixBytes !== size - 12) return null
+    const block = Buffer.alloc(frameSize * 2048)
+    for (let offset = 0; offset < bytes; offset += block.length) {
+      signal?.throwIfAborted()
+      const n = Math.min(block.length, bytes - offset)
+      if ((await file.read(block, 0, n, 44 + offset)).bytesRead !== n) throw new Error('Incomplete MPEG payload')
+      for (let i = 0; i < n; i += frameSize) {
+        if (block.readUInt32BE(i) !== 0xfff388c4) throw new Error('Invalid legacy device MPEG frame')
+      }
+    }
+    return bytes
+  } finally {
+    await file.close()
+  }
+}
+
 async function inputForDecode(path: string, directory: string, signal?: AbortSignal) {
   const payload = await sourcePayload(path)
-  if (payload.container !== 'riff-mpeg') return { path, ...payload }
-  const derived = join(directory, 'mpeg-payload.mp3')
-  await pipeline(
-    createReadStream(path, { start: payload.offset, end: payload.offset + payload.length - 1 }),
-    createWriteStream(derived, { flags: 'wx' }),
-    { signal }
+  if (payload.container === 'riff-mpeg' && payload.offset === 44) {
+    const length = await legacyMpegLength(path, payload.length, signal)
+    if (length !== null) {
+      return { ...payload, length, path: `subfile,,start,44,end,${44 + length},,:${path}` }
+    }
+  }
+  return withAudioPrefixInput(path, async (decoderInput) => {
+    if (payload.container !== 'riff-mpeg') return { path: decoderInput, ...payload }
+    const derived = join(directory, 'mpeg-payload.mp3')
+    await pipeline(
+      createReadStream(path, { start: payload.offset, end: payload.offset + payload.length - 1 }),
+      createWriteStream(derived, { flags: 'wx' }),
+      { signal }
+    )
+    return { path: derived, ...payload }
+  },
+    { checkContinue: () => { if (signal?.aborted) throw new Error('Audio preparation cancelled') } }
   )
-  return { path: derived, ...payload }
 }
 async function inspect(path: string, directory: string, signal?: AbortSignal) {
   const originalSha256 = await hashFile(path, signal)
@@ -239,28 +300,113 @@ async function inspect(path: string, directory: string, signal?: AbortSignal) {
 }
 export async function inspectStoredAudio(
   path: string,
-  options: { signal?: AbortSignal } = {}
+  options: {
+    signal?: AbortSignal
+    checkNullAudio?: {
+      contradicted: boolean
+      report: (result: NonNullable<ReturnType<AudioNullSignal['finish']>>) => void
+    }
+  } = {}
 ): Promise<RecordedAudioLayout> {
   const directory = await mkdtemp(join(tmpdir(), 'hidock-audio-inspect-'))
   try {
-    const { layout } = await inspect(path, directory, options.signal)
+    const { layout, input } = await inspect(path, directory, options.signal)
+    const gate = options.checkNullAudio
+    let evidence: ReturnType<AudioNullSignal['finish']> = null
+    if (gate && layout.channels <= 2) {
+      const pcm = new AudioNullSignal(layout.channels)
+      const decoded = await runAudioTool([
+        '-loglevel', 'info', '-xerror', '-i', input, '-map', '0:a:0', '-vn',
+        '-af', 'astats=measure_perchannel=Peak_level:measure_overall=none',
+        '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1'
+      ], options.signal, pcm)
+      if (decoded.code !== 0 || !pcm.isComplete(layout.durationSeconds)) {
+        throw new Error('Full source audio decode was inconclusive; automatic retry disabled')
+      }
+      evidence = pcm.finish(layout.durationSeconds, gate.contradicted)
+      // Check the decoder's native samples before resampling/PCM16 conversion
+      // can round an extremely weak signal down to zero.
+      if (evidence?.category === 'silent' || evidence?.category === 'quiet-floor') {
+        const peaks = [...decoded.stderr.matchAll(/\[Parsed_astats[^\n]+Peak level dB: (\S+)/g)]
+          .map(match => match[1])
+        if (peaks.length !== layout.channels) {
+          throw new Error('Native channel peak measurement was inconclusive; automatic retry disabled')
+        }
+        const nativeEvidenceMatches = evidence.channels.every((channel, index) => channel.kind === 'silent'
+          ? peaks[index] === '-inf'
+          : layout.sampleRate === 16000 && Number.isFinite(Number(peaks[index])) && Number(peaks[index]) < -45)
+        if (!nativeEvidenceMatches) evidence = null
+      }
+    }
     if ((await hashFile(path, options.signal)) !== layout.originalSha256) throw new Error('Audio source changed')
+    if (evidence && !options.signal?.aborted) gate?.report(evidence)
     return layout
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
 }
+async function inspectExtractedSection(path: string, seconds: number, signal?: AbortSignal) {
+  let category: NonNullable<ReturnType<AudioNullSignal['finish']>>['category'] | undefined
+  const layout = await inspectStoredAudio(path, {
+    signal, checkNullAudio: { contradicted: false, report: result => { category = result.category } }
+  })
+  if (Math.abs(layout.durationSeconds - seconds) > 0.1) {
+    throw new Error('The extracted audio section was incomplete')
+  }
+  return category
+}
+
+/** Prepare an owner-selected, padded section without losing source channels before inspection. */
+export async function prepareStoredAudioSection(
+  path: string, start: number, seconds: number, output: string, signal?: AbortSignal
+): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), 'hidock-audio-section-'))
+  try {
+    const { input, layout } = await inspect(path, directory, signal)
+    if (layout.channels > 2) throw new Error('Section transcription supports mono and stereo audio')
+    const expectedSeconds = Math.min(seconds, layout.durationSeconds - start)
+    if (expectedSeconds <= 0) throw new Error('The selected section is outside the audio')
+    const clip = join(directory, 'section-native.wav')
+    const extracted = await runAudioTool([
+      '-loglevel', 'error', '-xerror', '-i', input, '-ss', String(start), '-t', String(seconds),
+      '-map', '0:a:0', '-vn', '-c:a', 'pcm_f64le', '-n', clip
+    ], signal)
+    if (extracted.code !== 0) throw new Error('Section audio extraction failed')
+    if ((await hashFile(path, signal)) !== layout.originalSha256) throw new Error('Audio source changed during extraction')
+    const nativeCategory = await inspectExtractedSection(clip, expectedSeconds, signal)
+    if (nativeCategory === 'silent') throw new Error('The selected audio section is silent')
+    if (nativeCategory === 'quiet-floor') {
+      throw new Error('Only a quiet stationary floor was measured in the selected audio section')
+    }
+    const prepared = await runAudioTool([
+      '-loglevel', 'error', '-xerror', '-i', clip, '-map', '0:a:0', '-vn',
+      '-ar', '16000', '-c:a', 'pcm_s16le', '-n', output
+    ], signal)
+    if (prepared.code !== 0) throw new Error('Section audio preparation failed')
+    const providerCategory = await inspectExtractedSection(output, expectedSeconds, signal)
+    if (providerCategory === 'silent' || providerCategory === 'quiet-floor') {
+      throw new Error('The prepared audio section has no confirmed audible activity')
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
 /** Trusted parent-resolved paths only. Returned cleanup removes only this call's exclusive directory. */
 export async function prepareStoredAudioChannels(
   path: string,
   parent: string,
-  options: { signal?: AbortSignal; mapping?: RecordedAudioRoleMapping } = {}
+  options: { signal?: AbortSignal; mapping?: RecordedAudioRoleMapping; previewSeconds?: number } = {}
 ): Promise<{
   layout: RecordedAudioLayout
   transformVersion: string
   tracks: RecordedAudioChannel[]
   cleanup: () => Promise<void>
 }> {
+  const { previewSeconds } = options
+  if (previewSeconds !== undefined && (!Number.isInteger(previewSeconds) || previewSeconds < 1 || previewSeconds > 600)) {
+    throw new Error('Audio preview must be between 1 and 600 seconds')
+  }
   const directory = await mkdtemp(join(parent, 'audio-channels-'))
   const cleanup = () => rm(directory, { recursive: true, force: true })
   try {
@@ -293,7 +439,7 @@ export async function prepareStoredAudioChannels(
           '-threads',
           '2',
           '-t',
-          String(MAX_SECONDS + 1),
+          String(previewSeconds ?? MAX_SECONDS + 1),
           '-n',
           output
         ],
@@ -320,8 +466,10 @@ export async function prepareStoredAudioChannels(
     }
     if ((await hashFile(path, options.signal)) !== layout.originalSha256)
       throw new Error('Audio source changed during preparation')
-    layout.durationSeconds = tracks[0].durationSeconds
-    layout.durationSource = 'decoded-frames'
+    if (previewSeconds === undefined) {
+      layout.durationSeconds = tracks[0].durationSeconds
+      layout.durationSource = 'decoded-frames'
+    }
     return { layout, tracks, transformVersion: STORED_AUDIO_TRANSFORM_VERSION, cleanup }
   } catch (error) {
     await cleanup()

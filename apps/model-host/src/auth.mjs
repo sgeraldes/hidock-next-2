@@ -165,15 +165,31 @@ export class PairingStore {
   }
 
   /** Is this Authorization header one of ours? */
-  accepts(headerValue) {
+  #matchingToken(headerValue) {
     const raw = String(headerValue ?? '')
     const match = /^Bearer\s+(.+)$/i.exec(raw)
     if (!match) return false
     const presented = match[1].trim()
     for (const known of this.tokens) {
-      if (secretsMatch(tokenDigest(presented), known)) return true
+      if (secretsMatch(tokenDigest(presented), known)) return known
     }
     return false
+  }
+
+  accepts(headerValue) {
+    return Boolean(this.#matchingToken(headerValue))
+  }
+
+  revokeSelf(headerValue) {
+    const digest = this.#matchingToken(headerValue)
+    if (!digest) return false
+    const remaining = [...this.tokens].filter(value => value !== digest)
+    // Disconnecting the last client must not reopen automatic pairing after a restart.
+    const cancelled = this.autoCancelled || remaining.length === 0
+    this.save(remaining, { autoPairingCancelled: cancelled })
+    this.tokens.delete(digest)
+    this.autoCancelled = cancelled
+    return true
   }
 
   revokeAll() {

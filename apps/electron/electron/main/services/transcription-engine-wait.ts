@@ -22,20 +22,25 @@ import type { TranscriptionErrorClass } from './transcription-errors'
 const NO_ENGINE_CLASSES: ReadonlySet<TranscriptionErrorClass> = new Set(['credentials', 'unavailable'])
 
 /** How long the queue waits before it looks at the engines again. A changed key or host setting clears it sooner. */
-export const ENGINE_WAIT_RECHECK_MS = 5 * 60_000
+export const ENGINE_WAIT_RECHECK_MS = 30_000
 
 /**
  * A refused key is not tried again for this long while it stays the same key.
- * Topping up credit does not change the key, so after this one more call finds out.
+ * Topping up credit does not change the key, so probe it again after a short cooldown.
  */
-export const CREDENTIAL_REFUSAL_TTL_MS = 60 * 60_000
+export const CREDENTIAL_REFUSAL_TTL_MS = 60_000
 
 const EXHAUSTED_PREFIX = 'No transcription engine succeeded: '
 
 /** True when every attempt ended because its engine could not run: a missing or refused key, a model not prepared. */
-export function noEngineCouldTakeJob(attempts: ReadonlyArray<Pick<EngineAttempt, 'outcome' | 'errorClass'>>): boolean {
+export function noEngineCouldTakeJob(
+  attempts: ReadonlyArray<Pick<EngineAttempt, 'outcome' | 'errorClass' | 'automaticRetryAllowed'>>,
+  retryTemporary = false
+): boolean {
   return attempts.length > 0 && attempts.every((attempt) =>
-    attempt.outcome !== 'succeeded' && attempt.errorClass !== undefined && NO_ENGINE_CLASSES.has(attempt.errorClass))
+    attempt.outcome !== 'succeeded' && attempt.errorClass !== undefined &&
+      (NO_ENGINE_CLASSES.has(attempt.errorClass) || (retryTemporary && attempt.automaticRetryAllowed !== false &&
+        (attempt.errorClass === 'transient' || attempt.errorClass === 'quota'))))
 }
 
 /** Only rows that failed this recently go back to waiting; older ones stay as the owner left them. */

@@ -2,7 +2,7 @@
 import argparse
 import importlib.util
 import json
-import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +15,9 @@ def main() -> None:
     parser.add_argument('--exe', required=True)
     parser.add_argument('--model', required=True)
     parser.add_argument('--port', required=True, type=int)
+    parser.add_argument('--benchmark-alias')
+    parser.add_argument('--low-reasoning', action='store_true')
+    parser.add_argument('--gpu-layers-expected', type=int)
     args = parser.parse_args()
     if sys.platform != 'win32' or not 1024 <= args.port <= 65535:
         raise ValueError('Native Windows and a loopback port are required')
@@ -25,11 +28,18 @@ def main() -> None:
     spec.loader.exec_module(module)
     policy = module.apply_resource_policy()
     print(json.dumps({'resourcePolicy': policy}), flush=True)
+    benchmark_flags = []
+    if args.benchmark_alias:
+        benchmark_flags = ['--alias', args.benchmark_alias, '--fit', 'off', '--flash-attn', 'on',
+                           '--log-verbosity', '5']
+    template_flags = ['--chat-template-kwargs', '{"enable_thinking":false}']
+    if args.low_reasoning:
+        template_flags = ['--reasoning', 'on', '--reasoning-effort', 'low', '--no-reasoning-preserve']
     child = subprocess.Popen([args.exe, '--model', args.model, '--host', '127.0.0.1',
                               '--port', str(args.port), '--device', 'CUDA0', '--gpu-layers', 'all',
                               '--threads', str(policy['threads']), '--parallel', '1', '--ctx-size', '8192',
                               '--n-predict', '2048', '--no-context-shift', '--jinja',
-                              '--chat-template-kwargs', '{"enable_thinking":false}'],
+                              *template_flags, *benchmark_flags],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
     print(json.dumps({'nativePid': child.pid}), flush=True)
@@ -37,9 +47,13 @@ def main() -> None:
     stderr_tail = bytearray()
     def drain_stderr() -> None:
         while True:
-            chunk = child.stderr.read(1024)
+            chunk = child.stderr.readline()
             if not chunk:
                 break
+            if args.gpu_layers_expected:
+                layers = re.search(rb'offloaded (\d+)/(\d+) layers', chunk)
+                if layers and all(int(value) == args.gpu_layers_expected for value in layers.groups()):
+                    print(json.dumps({'cudaLayers': args.gpu_layers_expected}), flush=True)
             stderr_tail.extend(chunk)
             del stderr_tail[:-4000]
     reader = threading.Thread(target=drain_stderr, daemon=True)

@@ -4,12 +4,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const mockInteractionsCreate = vi.fn()
+const mockGenerateContentStream = vi.fn()
 const mockFilesUpload = vi.fn()
 const mockFilesDelete = vi.fn()
 
 vi.mock('@google/genai', () => {
   class GoogleGenAI {
-    models = { generateContentStream: vi.fn() }
+    models = { generateContentStream: mockGenerateContentStream }
     interactions = { create: mockInteractionsCreate }
     files = { upload: mockFilesUpload, get: vi.fn(), delete: mockFilesDelete }
   }
@@ -58,7 +59,8 @@ beforeEach(() => {
   mockFilesDelete.mockResolvedValue(undefined)
 })
 
-const engine = () => new GeminiEngine({ apiKey: 'x', model: 'gemini-3.5-transcribe', language: 'es' })
+const engine = (checkpoints?: { execute<T>(key: string, request: () => Promise<T>): Promise<T> }) =>
+  new GeminiEngine({ apiKey: 'x', model: 'gemini-3.5-transcribe', language: 'es', checkpoints })
 const twoSpans = { source: 'mic' as const, durationSeconds: 600, speechIntervals: [{ start: 10, end: 20 }, { start: 400, end: 410 }] }
 
 describe('GeminiEngine and the rate limit', () => {
@@ -69,6 +71,58 @@ describe('GeminiEngine and the rate limit', () => {
     expect(quotaRetrySeconds(new Error('RESOURCE_EXHAUSTED: quota'))).toBe(30)
     expect(quotaRetrySeconds(new Error('fetch failed'))).toBeNull()
     expect(quotaRetrySeconds(Object.assign(new Error('400 Bad Request'), { status: 400 }))).toBeNull()
+  })
+
+  it.each([
+    ['the observed Google JSON error', Object.assign(new Error(JSON.stringify({ error: {
+      code: 402, message: 'Your prepayment credits are depleted.', status: 'RESOURCE_EXHAUSTED'
+    } })), { status: 402 })],
+    ['HTTP 402 with a quota status', Object.assign(new Error('RESOURCE_EXHAUSTED: Your prepayment credits are depleted.'), { status: 402 })],
+    ['a depleted-credit response without numeric status', new Error(JSON.stringify({ error: {
+      code: 402, message: 'Your prepayment credits are depleted.', status: 'RESOURCE_EXHAUSTED'
+    } }))],
+    ['a JSON 402 with generic billing text', new Error(JSON.stringify({ error: {
+      code: 402, message: 'Payment required', status: 'RESOURCE_EXHAUSTED'
+    } }))],
+    ['a string HTTP status', Object.assign(new Error('RESOURCE_EXHAUSTED'), { status: '402' })],
+  ])('does not wait or resend for %s', async (_label, depleted) => {
+    vi.useFakeTimers()
+    try {
+      const execute = vi.fn()
+      const checkpoints = {
+        execute: async <T>(key: string, request: () => Promise<T>): Promise<T> => {
+          execute(key)
+          return request()
+        },
+      }
+      mockInteractionsCreate.mockRejectedValue(depleted)
+      const run = collect(engine(checkpoints).transcribe(wav(600), twoSpans)).catch((error: unknown) => error)
+      await vi.advanceTimersByTimeAsync(100_000)
+      expect(await run).toBeInstanceOf(Error)
+      expect(mockInteractionsCreate).toHaveBeenCalledTimes(1)
+      expect(execute).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not resend a depleted-credit generateContent request', async () => {
+    vi.useFakeTimers()
+    try {
+      const depleted = Object.assign(new Error(JSON.stringify({ error: {
+        code: 402, message: 'Your prepayment credits are depleted.', status: 'RESOURCE_EXHAUSTED'
+      } })), { status: 402 })
+      mockGenerateContentStream.mockRejectedValue(depleted)
+      const generateContentEngine = new GeminiEngine({ apiKey: 'x', model: 'gemini-3.8-flash' })
+      const run = collect(generateContentEngine.transcribe(wav(60), {
+        source: 'mic', durationSeconds: 60
+      })).catch((error: unknown) => error)
+      await vi.advanceTimersByTimeAsync(100_000)
+      expect(await run).toBeInstanceOf(Error)
+      expect(mockGenerateContentStream).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('reads waits given in hours and minutes', () => {
@@ -89,15 +143,23 @@ describe('GeminiEngine and the rate limit', () => {
   it('waits out a 429 on the second span and sends that span again', async () => {
     vi.useFakeTimers()
     try {
+      const execute = vi.fn()
+      const checkpoints = {
+        execute: async <T>(key: string, request: () => Promise<T>): Promise<T> => {
+          execute(key)
+          return request()
+        },
+      }
       mockInteractionsCreate
         .mockResolvedValueOnce(word(1))
         .mockRejectedValueOnce(quota('2s'))
         .mockResolvedValueOnce(word(2))
-      const run = collect(engine().transcribe(wav(600), twoSpans))
+      const run = collect(engine(checkpoints).transcribe(wav(600), twoSpans))
       await vi.advanceTimersByTimeAsync(10_000)
       const segments = await run
       expect(segments.map((s) => Math.round(s.startTime * 10) / 10)).toEqual([10.5, 401.5])
       expect(mockInteractionsCreate).toHaveBeenCalledTimes(3)
+      expect(execute).toHaveBeenCalledTimes(3)
     } finally {
       vi.useRealTimers()
     }

@@ -721,6 +721,7 @@ export const TEARDOWN_CHANNELS: string[] = [
   'jensen:isP1Device',
   'jensen:getModel',
   'jensen:getAudioDiagnostics',
+  'jensen:getLiveAudioStatus',
   'jensen:getRecordingCapabilities',
   'jensen:getRecordingProfile',
   // --- device-sync / pipeline teardown + observation ---

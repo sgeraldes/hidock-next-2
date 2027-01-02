@@ -38,7 +38,7 @@ import { TranscriptIntegrityPanel } from './TranscriptIntegrityPanel'
 import { TranscriptTimingReview, useTranscriptTimingReview } from './TranscriptTimingReview'
 import { useTranscriptSegmentNavigation, readerTimingIssueLines, type ReaderTimingIssue } from '../utils/transcriptSegmentNavigation'
 import { TranscriptionStatusBadge } from './TranscriptionStatusBadge'
-import { TranscriptionAttempts } from './TranscriptionAttempts'
+import { RecordingRecovery, RecoveryStatus } from './RecordingRecovery'
 import { StatusIcon } from './StatusIcon'
 import { WaveformPlayer, type TimelineEvent, type TimelineEventDetail, type TimelineEventPatch, type SentimentScorePoint, type WaveformPlayerMode } from './WaveformPlayer'
 import { SpeakerAssignPopover, type AssignScope } from './SpeakerAssignPopover'
@@ -526,6 +526,7 @@ export function SourceReader({
   // waveform decode backfills it; show the freshly-decoded value meanwhile.
   const activePlayback = useUIStore(s => s.isPlaying && s.currentlyPlayingId === recording?.id)
   const waveformChannels = useUIStore(s => s.waveformLoadedForId === recording?.id ? s.playbackWaveformChannels : null)
+  const [recoveryOpen, setRecoveryOpen] = useState(false)
   const queueFailure = useTranscriptionStore(s => Array.from(s.queue.values()).find(item => item.recordingId === recording?.id && item.status === 'failed')?.error)
   const livePlaybackDuration = useUIStore((s) => s.waveformDuration || (Number.isFinite(s.playbackDuration) ? s.playbackDuration : 0))
   const waveformLoadedForId = useUIStore((s) => s.waveformLoadedForId)
@@ -1637,20 +1638,17 @@ export function SourceReader({
             <StatusIcon recording={recording} />
           </span>
           {isAudioSource ? (
-            recording.transcriptionStatus === 'error' ? (
-              <>
-                <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-destructive">
-                  Failed: {recording.transcriptionError || queueFailure || processingRuns.find(run => run.status === 'failed')?.error_message || 'Reason unavailable'}
-                </span>
-                <TranscriptionAttempts recordingId={recording.id} refreshKey={queueFailure} />
-              </>
-            ) : <TranscriptionStatusBadge status={recording.transcriptionStatus} />
+            recording.transcriptionStatus === 'error' ? null : <TranscriptionStatusBadge status={recording.transcriptionStatus} />
           ) : (
             <span className="rounded-full bg-muted px-2 py-0.5 font-medium capitalize text-foreground">{sourceType}</span>
           )}
         </div>
         </div>
       )}
+        {isAudioSource && recording.transcriptionStatus === 'error' && (!maximizedSection || maximizedSection === 'player') && <>
+          <RecoveryStatus recordingId={recording.id} refreshKey={queueFailure} onOpen={() => setRecoveryOpen(true)} />
+        </>}
+        {isAudioSource && recoveryOpen && <RecordingRecovery key={recording.id} recordingId={recording.id} rawError={recording.transcriptionError || queueFailure || processingRuns.find(run => run.status === 'failed')?.error_message || undefined} open={recoveryOpen} onOpenChange={setRecoveryOpen} />}
       {(!maximizedSection || maximizedSection === 'player') && (
         <div className="shrink-0 border-y bg-background" data-testid="reader-dock">
         {/* Primary CTAs */}
@@ -1733,7 +1731,7 @@ export function SourceReader({
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => requestTranscribe(() => onTranscribe?.())}
+                  onClick={() => recording.transcriptionStatus === 'error' ? setRecoveryOpen(true) : requestTranscribe(() => onTranscribe?.())}
                   disabled={isTranscribeBusy}
                   className="gap-2 rounded-r-none border-r-0"
                   aria-busy={recording.transcriptionStatus === 'processing' || undefined}
@@ -1757,7 +1755,7 @@ export function SourceReader({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={isTranscribeBusy}
+                      disabled={isTranscribeBusy || recording.transcriptionStatus === 'error'}
                       className="rounded-l-none px-2"
                       aria-label="Choose transcription method"
                       title="Choose transcription method"
@@ -2214,8 +2212,9 @@ export function SourceReader({
                   <>
                     <p className="text-sm font-medium text-foreground">{audioSkip.title}</p>
                     <p className="mt-1 text-sm text-muted-foreground">
-                      {audioSkip.detail} Transcription, summary and the other AI steps were skipped.
-                      To transcribe it anyway, choose Clear rating in its row menu, then pick a method from the arrow next to Transcribe.
+                      {audioSkip.detail} Transcription, summary and the other AI steps were skipped.{' '}
+                      {audioSkip.belowLimit ? 'Select a method next to Transcribe to process the original audio.'
+                        : 'To transcribe it anyway, choose Clear rating in its row menu, then pick a method from the arrow next to Transcribe.'}
                     </p>
                   </>
                 ) : (
@@ -2767,7 +2766,7 @@ function spokenLength(seconds: number): string {
  *  because it is silent or holds only noise. 'audio_silent' and 'audio_noise'
  *  mirror AUDIO_SILENT_REASON_CODE and AUDIO_NOISE_REASON_CODE in the main
  *  process (services/transcription.ts). Null otherwise. */
-function findAudioSkip(runs: ReaderProcessingRun[]): { title: string; detail: string } | null {
+function findAudioSkip(runs: ReaderProcessingRun[]): { title: string; detail: string; belowLimit?: boolean } | null {
   const vad = runs.find((processingRun) => processingRun.stage === 'vad')
   if (!vad?.quality_json) return null
   try {
@@ -2776,9 +2775,16 @@ function findAudioSkip(runs: ReaderProcessingRun[]): { title: string; detail: st
       soundSeconds?: unknown
       durationSeconds?: unknown
       longestSoundSeconds?: unknown
+      minimumSpeechSeconds?: unknown
+      nonSilentSeconds?: unknown
     }
     if (!Array.isArray(quality.reasonCodes)) return null
     const duration = typeof quality.durationSeconds === 'number' ? quality.durationSeconds : null
+    if (quality.reasonCodes.includes('below_speech_limit') && typeof quality.minimumSpeechSeconds === 'number' &&
+      typeof quality.nonSilentSeconds === 'number') {
+      return { title: 'Below the automatic speech minimum', belowLimit: true,
+        detail: `${quality.nonSilentSeconds.toFixed(2)} seconds of speech detected. Minimum: ${quality.minimumSpeechSeconds} seconds.` }
+    }
     if (quality.reasonCodes.includes('audio_silent')) {
       return { title: 'Silent audio', detail: duration !== null ? `No sound in ${spokenLength(duration)}.` : 'No sound at all.' }
     }

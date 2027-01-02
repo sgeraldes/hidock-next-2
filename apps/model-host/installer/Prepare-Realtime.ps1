@@ -7,8 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $InstallDir = Split-Path -Parent $PSCommandPath
 $transcriptStarted = $false
-$sample = $null
-$raw = $null
+$samples = @()
 
 function Invoke-BoundedChild([string] $Executable, [string[]] $Arguments, [int] $TimeoutSeconds) {
   $childLog = Join-Path $logDir ('realtime-child-' + [guid]::NewGuid().ToString())
@@ -28,8 +27,34 @@ function Invoke-BoundedChild([string] $Executable, [string[]] $Arguments, [int] 
     $child.WaitForExit() # drain redirected output after the bounded wait completed
     $child.Refresh()
     if ($null -eq $child.ExitCode) { throw "Realtime preparation child exit status unavailable; see $childLog.err.log." }
-    if ($child.ExitCode -ne 0) { throw "Realtime preparation child failed (exit $($child.ExitCode)); see $childLog.err.log." }
+    if ($child.ExitCode -ne 0) {
+      $detail = Get-Content -LiteralPath ($childLog + '.err.log') -Tail 1 -ErrorAction SilentlyContinue
+      $suffix = ''
+      if ($detail -and $detail.Trim()) { $suffix = ' ' + $detail.Trim() }
+      throw "Realtime preparation child failed (exit $($child.ExitCode)).$suffix See $childLog.err.log."
+    }
   } finally { $child.Dispose() }
+}
+
+function New-RealtimeFixture([string] $Raw, [string] $Sample, [string] $Phrase) {
+  # Always use Windows PowerShell System.Speech, even when launched by pwsh.
+  # The synthesis and conversion each run in an owned bounded child.
+  $escapedRaw = $Raw.Replace("'", "''")
+  $escapedPhrase = $Phrase.Replace("'", "''")
+  $speechScript = @"
+`$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+`$speech = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try {
+  `$speech.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, [Globalization.CultureInfo]::GetCultureInfo('en-US'))
+  `$speech.SetOutputToWaveFile('$escapedRaw')
+  `$speech.Speak('$escapedPhrase')
+} finally { `$speech.Dispose() }
+"@
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($speechScript))
+  Invoke-BoundedChild "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) 30
+  Invoke-BoundedChild $ffmpeg @('-nostdin', '-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', ('"' + $Raw + '"'),
+    '-t', '15', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', ('"' + $Sample + '"')) 30
 }
 
 try {
@@ -54,32 +79,30 @@ try {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Install the complete model host package first.' }
   }
   $id = [guid]::NewGuid().ToString()
-  $raw = Join-Path $HostRoot ("realtime-test-$id-raw.wav")
-  $sample = Join-Path $HostRoot ("realtime-test-$id.wav")
-  # Use the Windows PowerShell System.Speech runtime even when invoked from pwsh.
-  # Synthesis itself runs in an owned bounded child, never indefinitely in the tray operation.
-  $escapedRaw = $raw.Replace("'", "''")
-  $speechScript = @"
-`$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-`$speech = New-Object System.Speech.Synthesis.SpeechSynthesizer
-try {
-  `$speech.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, [Globalization.CultureInfo]::GetCultureInfo('en-US'))
-  `$speech.SetOutputToWaveFile('$escapedRaw')
-  `$speech.Speak('This is a live transcription test. We are checking the microphone stream. The meeting starts tomorrow morning.')
-} finally { `$speech.Dispose() }
-"@
-  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($speechScript))
-  Invoke-BoundedChild "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) 30
-  Invoke-BoundedChild $ffmpeg @('-nostdin', '-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', ('"' + $raw + '"'),
-    '-t', '15', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', ('"' + $sample + '"')) 30
-  # This helper checks both daemon ports, owns the shared preparation lock,
-  # verifies CUDA process attribution and persists proof only after clean teardown.
-  Invoke-BoundedChild $node @(('"' + $helper + '"'), ('"' + $HostRoot + '"'), ('"' + $sample + '"'), 'en', '--already-stopped') 150
-  Write-Host 'Native realtime partial, final, cancellation and teardown verification passed.'
+  $primary = Join-Path $HostRoot ("realtime-test-$id-primary.wav")
+  $secondary = Join-Path $HostRoot ("realtime-test-$id-secondary.wav")
+  $primaryRaw = Join-Path $HostRoot ("realtime-test-$id-primary-raw.wav")
+  $secondaryRaw = Join-Path $HostRoot ("realtime-test-$id-secondary-raw.wav")
+  $samples = @($primary, $secondary, $primaryRaw, $secondaryRaw)
+  New-RealtimeFixture $primaryRaw $primary 'This is a live transcription test. We are checking the microphone stream. The meeting starts tomorrow morning.'
+  $monoArguments = @(('"' + $helper + '"'), ('"' + $HostRoot + '"'), ('"' + $primary + '"'), 'en', '--already-stopped')
+  # Persist mono immediately. A failure in the independent stereo stage must
+  # never discard a successful mono check.
+  Invoke-BoundedChild $node $monoArguments 150
+  Write-Host 'Mono realtime verified with a partial, a final, cancellation and clean teardown.'
+
+  $stage = 'synthesizing the second track'
+  try {
+    New-RealtimeFixture $secondaryRaw $secondary 'Bright yellow flowers grow beside the mountain path. This afternoon I bought three apples, some bread, and an orange.'
+    $stage = 'validating two concurrent CUDA contexts'
+    Invoke-BoundedChild $node ($monoArguments + ('"' + $secondary + '"')) 150
+    Write-Host 'Stereo realtime verified with independent partials and finals on both tracks, clean drain and teardown.'
+  } catch {
+    Write-Warning "Mono realtime is ready. Stereo qualification did not pass while ${stage}: $($_.Exception.Message)"
+  }
 } finally {
-  foreach ($path in @($sample, $raw)) {
-    if ($path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+  foreach ($path in $samples) {
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
   }
   if ($transcriptStarted) { Stop-Transcript | Out-Null }
   if ($RestartTray) {

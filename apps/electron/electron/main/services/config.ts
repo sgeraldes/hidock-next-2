@@ -1,3 +1,4 @@
+import { normalizeProcessingTaskSettings } from '../../../src/shared/processing-task-settings'
 import { app, safeStorage } from 'electron'
 import { isDeviceValidationLaunch } from '../recovery-mode'
 import { join } from 'path'
@@ -126,6 +127,8 @@ function secretForDisk<T extends string | undefined>(value: T, field: string): T
 }
 
 export interface AppConfig {
+  processingTasks?: import('../../../src/shared/processing-task-settings').ProcessingTaskSelections
+  generationProfiles?: import('../../../src/shared/generation-profiles').GenerationTaskSelections
   version: string
   storage: {
     dataPath: string
@@ -154,6 +157,7 @@ export interface AppConfig {
     maiTranscribeApiKey?: string
     maiTranscribeEndpoint?: string
     transcriptionExecution?: 'local' | 'remote' | 'auto'
+    processingDestination?: 'prefer-remote' | 'remote' | 'local' | null
     remoteAsrModel?: string
     /**
      * Engines to try in order when a transcription fails (16-oct-2026):
@@ -161,6 +165,7 @@ export interface AppConfig {
      * Absent means the measured default (transcription-engine-chain.ts).
      */
     engineChain?: string[]
+    routingPolicy?: import('../../../src/shared/transcription-routing').RoutingPolicy
     /** Extra tries on the same engine per error class; absent classes use the defaults. */
     engineRetries?: Partial<Record<'transient' | 'quota' | 'incomplete' | 'unavailable' | 'credentials' | 'input' | 'unknown', number>>
     /** false: only the first engine runs. Absent means true. */
@@ -172,6 +177,12 @@ export interface AppConfig {
     geminiApiKey: string
     geminiModel: string
     localAsrPath: string
+    localAsrVulkan?: {
+      executable: string
+      modelPath: string
+      deviceIndex: number
+      model?: 'openai/whisper-large-v3' | 'nvidia/parakeet-tdt-0.6b-v3'
+    }
     localAsrHfToken: string
     localAsrVocabularyFile: string
     localAsrDiarize: boolean
@@ -213,7 +224,8 @@ export interface AppConfig {
      * also changes nothing, because every one of those sends the recording back
      * to the local worker.
      */
-    liveTranscriptionProvider?: 'gemini-live' | 'remote-nemotron'
+    liveTranscriptionProvider?: 'gemini-live' | 'remote-nemotron' | 'local-nemotron'
+    localNemotronLive?: import('./local-nemotron-runtime').LocalNemotronSettings
     liveTranscriptionLanguage?: 'en' | 'es'
     modelHostUrl?: string
     remoteDiarizationModel?: string
@@ -711,6 +723,12 @@ export function migrateGeminiKeyToCredentialStore(cfg: AppConfig): boolean {
  * the credential store, and two processes doing that at once would clobber each
  * other. The brain needs the storage paths, not the model settings.
  */
+function normalizeTaskConfig(current: AppConfig): AppConfig {
+  return current.processingTasks === undefined
+    ? current
+    : { ...current, processingTasks: normalizeProcessingTaskSettings(current.processingTasks) }
+}
+
 export async function initializeConfig(options: { persist?: boolean } = {}): Promise<void> {
   const persist = options.persist !== false
   const configPath = getConfigPath()
@@ -730,7 +748,7 @@ export async function initializeConfig(options: { persist?: boolean } = {}): Pro
         }
       }
       // Merge with defaults to handle new fields
-      config = deepMerge(DEFAULT_CONFIG, savedConfig)
+      config = normalizeTaskConfig(deepMerge(DEFAULT_CONFIG, savedConfig))
       applyRagSettings(config)
       applyQualityRules(config)
       applyCalendarWindow(config)
@@ -781,6 +799,10 @@ export function getDefaultConfig(): AppConfig {
 }
 
 export async function saveConfig(newConfig: Partial<AppConfig>): Promise<void> {
+  if (newConfig.transcription?.routingPolicy !== undefined) {
+    const { RoutingPolicySchema } = await import('../../../src/shared/transcription-routing')
+    RoutingPolicySchema.parse(newConfig.transcription.routingPolicy)
+  }
   // Snapshot the PRIOR in-memory config and the PRIOR plaintext key BEFORE merging
   // so we can (a) roll back a failed store write on a key change (HIGH-4) and
   // (b) compensate a store write that succeeded but whose config.json write then
@@ -798,7 +820,7 @@ export async function saveConfig(newConfig: Partial<AppConfig>): Promise<void> {
     priorStoreValue = null
   }
 
-  config = deepMerge(config, newConfig)
+  config = normalizeTaskConfig(deepMerge(config, newConfig))
   applyRagSettings(config)
   applyQualityRules(config)
   applyCalendarWindow(config)

@@ -19,6 +19,8 @@ import { PairingStore } from './auth.mjs'
 import { runDiarization } from './diarize.mjs'
 import { checkDecisionRequest } from './decide.mjs'
 import { HostTelemetry } from './telemetry.mjs'
+import { describeGenerationFailure } from './generation.mjs'
+import { benchmarkGenerationProfile } from './generation-catalog.mjs'
 import { dashboardHtml, dashboardScript } from './dashboard.mjs'
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
@@ -157,6 +159,20 @@ export function createHandler(deps) {
   const diarize = deps.diarize || runDiarization
   const telemetry = deps.telemetry || new HostTelemetry({ hasGpu: () => Boolean(deps.capabilities().gpu) })
   if (deps.jobs) deps.jobs.telemetry = telemetry
+  const cudaAdmission = () => deps.hostSettings?.cudaAdmission(telemetry.snapshot())
+  const requireCudaCapacity = res => {
+    const reason = cudaAdmission()
+    if (!reason) return true
+    sendJson(res, 429, { error: reason })
+    return false
+  }
+  const requiresCuda = job => {
+    if (!deps.hostSettings || job.stage === 'vad' || job.stage === 'alignment') return false
+    const controls = deps.hostSettings.get()
+    return controls.backend === 'cuda' ||
+      controls.engines.some(engine => engine.stage === job.stage && engine.model === job.model && engine.backend === 'cuda') ||
+      (job.stage === 'diarization' && deps.setup?.report().device === 'cuda')
+  }
   deps.onTelemetry?.(telemetry)
 
   return async function handle(req, res) {
@@ -164,8 +180,54 @@ export function createHandler(deps) {
     const path = url.pathname
 
     try {
+      if (req.method === 'DELETE' && path === '/v1/pairing/self') {
+        if (!req.socket.encrypted && !isLocalRequest(req)) {
+          sendJson(res, 426, { error: 'TLS is required outside loopback' })
+          return
+        }
+        const revoked = deps.pairing.revokeSelf(req.headers.authorization)
+        sendJson(res, revoked ? 200 : 401, { revoked })
+        return
+      }
       if (preparingAsr && req.method !== 'GET') {
         sendJson(res, 409, { error: 'Runtime maintenance is in progress; reconnect after it finishes' }); return
+      }
+      if (path === '/v1/host-settings' || path === '/v1/host-control') {
+        if (!req.socket.encrypted && !isLocalRequest(req)) {
+          sendJson(res, 426, { error: 'TLS is required outside loopback' }); return
+        }
+        if (!deps.pairing.accepts(req.headers.authorization)) {
+          sendJson(res, 401, { error: 'Pair this client first' }); return
+        }
+        if (!deps.hostSettings) {
+          sendJson(res, 404, { error: 'Host controls are unavailable' }); return
+        }
+        const report = () => ({ settings: deps.hostSettings.get(), state: deps.state.publicState() })
+        if (req.method === 'GET' && path === '/v1/host-settings') {
+          await deps.hostSettings.refreshStorage()
+          sendJson(res, 200, report()); return
+        }
+        if (req.method === 'PUT' && path === '/v1/host-settings') {
+          const body = await readJsonBody(req)
+          if (preparingAsr || deps.state.activeJob || telemetry.snapshot().activeJobs.length ||
+              ['validating', 'repairing'].includes(deps.setup?.report().status)) {
+            sendJson(res, 409, { error: 'Wait until the host is idle before changing its resources' }); return
+          }
+          deps.hostSettings.update(body)
+          if (body.temporaryAudio === 'erase') await deps.jobs?.expire()
+          // Release any idle CUDA worker before acknowledging the policy change.
+          await deps.decide?.stop()
+          sendJson(res, 200, report()); return
+        }
+        if (req.method === 'POST' && path === '/v1/host-control') {
+          const body = await readJsonBody(req)
+          if (!body || Object.keys(body).length !== 1 || !['pause-admission', 'resume-admission'].includes(body.action)) {
+            sendJson(res, 400, { error: 'Choose pause-admission or resume-admission' }); return
+          }
+          deps.hostSettings.setAdmission(body.action === 'pause-admission')
+          sendJson(res, 200, report()); return
+        }
+        sendJson(res, 405, { error: 'Unsupported host control method' }); return
       }
       if (path === '/v1/health' || path === '/v1/capabilities' || path === '/v1/embeddings' || path === '/v1/generate' || path === '/v1/jobs' || path.startsWith('/v1/jobs/')) {
         if (!req.socket.encrypted && !isLocalRequest(req)) {
@@ -175,26 +237,30 @@ export function createHandler(deps) {
           sendJson(res, 401, { error: 'Pair this client first' }); return
         }
         if (req.method === 'GET' && path === '/v1/health') {
-          sendJson(res, 200, { protocolVersion: 1, version: VERSION, state: deps.state.publicState() }); return
+          const generationProfiles = await deps.generation?.profiles?.()
+          sendJson(res, 200, { protocolVersion: 1, version: VERSION, state: deps.state.publicState(),
+            ...(generationProfiles ? { generationProfiles } : {}) }); return
         }
         if (req.method === 'GET' && path === '/v1/capabilities') {
+          const generationProfiles = await deps.generation?.profiles?.()
           const capabilities = deps.capabilities()
           sendJson(res, 200, { protocolVersion: 1, version: VERSION, ...capabilities,
+            ...(capabilities.vadModels?.includes('silero-6.2-stereo') && { sileroSensitivity: true }),
+            ...(deps.jobs?.reuse && { pipelineInputSeconds: 60 }),
+            ...(generationProfiles ? { generationProfiles } : {}),
             stages: [...(capabilities.capabilities.includes('diarize') || capabilities.diarizationModels?.length ? ['diarization'] : []),
               ...(capabilities.capabilities.includes('vad') ? ['vad'] : []),
               ...((capabilities.asrModels || []).length ? ['transcription'] : []),
               ...((capabilities.alignmentModels || []).length ? ['alignment'] : [])],
             models: [...(capabilities.diarizationModels ?? (capabilities.capabilities.includes('diarize') ? [...PINNABLE_MODELS] : [])),
-              ...(capabilities.capabilities.includes('vad') ? ['energy-vad-safety-v1'] : []),
+              ...(capabilities.capabilities.includes('vad') ? capabilities.vadModels ?? ['energy-vad-safety-v1', 'energy-vad-stereo-v2'] : []),
               ...(capabilities.asrModels || []).filter(model => ASR_MODELS.has(model))],
             alignmentModels: capabilities.alignmentModels || [],
             defaultAsrModel: capabilities.asrModels?.[0] || null,
-            retention: { audio: 'until job ends', resultSeconds: 86400 } }); return
+            retention: { audio: deps.hostSettings?.retainInterrupted() ? 'up to 15 minutes for interrupted recovery' : 'until job ends', resultSeconds: 86400 } }); return
         }
         if (path === '/v1/generate') {
           if (req.method !== 'POST') { sendJson(res, 405, { error: 'Use POST' }); return }
-          const profile = await deps.generation?.profile()
-          if (!profile?.ready) { sendJson(res, 503, { error: 'Managed generation is not validated' }); return }
           const body = await readJsonBody(req, 80000)
           if (!body || !Array.isArray(body.messages) || body.messages.length < 1 || body.messages.length > 64 ||
               body.messages.some(item => !item || !['system', 'user', 'assistant'].includes(item.role) || typeof item.content !== 'string') ||
@@ -204,6 +270,16 @@ export function createHandler(deps) {
               (body.jsonMode !== undefined && typeof body.jsonMode !== 'boolean')) {
             sendJson(res, 400, { error: 'Invalid generation request or quota' }); return
           }
+          if (body.profile !== undefined &&
+              (typeof body.profile !== 'string' || !benchmarkGenerationProfile(body.profile))) {
+            sendJson(res, 400, { error: 'Unknown generation profile' }); return
+          }
+          const profile = await deps.generation?.profile(body.profile)
+          if (!profile?.ready || deps.hostSettings?.allows('cuda') === false) {
+            sendJson(res, 503, { error: 'Managed generation is unavailable on the selected backend' }); return
+          }
+          if (req.aborted || res.destroyed) return
+          if (!requireCudaCapacity(res)) return
           if (body.expectedModelVersion !== profile.modelVersion) { sendJson(res, 409, { error: 'Generation model changed; select it again' }); return }
           if (!deps.state.canAdmit() || telemetry.snapshot().activeJobs.length) { sendJson(res, 409, { error: 'Host is busy or paused' }); return }
           const controller = new AbortController()
@@ -215,12 +291,15 @@ export function createHandler(deps) {
           res.once('close', disconnected)
           try {
             const result = await deps.generation.run(body, { signal: controller.signal })
-            if (result.modelVersion !== profile.modelVersion || result.model !== profile.model || typeof result.text !== 'string') throw Error('Generation result changed identity')
+            if (result.modelVersion !== profile.modelVersion || result.model !== profile.model ||
+                result.profile !== body.profile || typeof result.text !== 'string') throw Error('Generation result changed identity')
             telemetry.finish(jobId, 'completed', result.device, result)
             if (!controller.signal.aborted) sendJson(res, 200, result)
           } catch (error) {
             telemetry.finish(jobId, controller.signal.aborted ? 'cancelled' : 'failed')
-            if (!controller.signal.aborted) sendJson(res, 502, { error: 'Managed generation failed; no fallback' })
+            if (!controller.signal.aborted) {
+              sendJson(res, 502, { error: 'Managed generation failed; no fallback', failure: describeGenerationFailure(error) })
+            }
           } finally {
             req.removeListener('aborted', abort); res.removeListener('close', disconnected)
             if (deps.state.activeJob === controller) deps.state.activeJob = null
@@ -236,7 +315,9 @@ export function createHandler(deps) {
           try { request = validateSemanticRequest(raw) }
           catch { sendJson(res, 400, { error: 'Invalid or oversized semantic embedding request' }); return }
           if (raw.expectedSpaceId !== profile.spaceId) { sendJson(res, 409, { error: 'Semantic space changed; explicitly bind the current model before indexing' }); return }
-          if (!deps.state.canAdmit()) { sendJson(res, 409, { error: 'The host is not available for embedding work' }); return }
+          if (deps.hostSettings?.allows('cpu') === false || !deps.state.canAdmit()) {
+            sendJson(res, 409, { error: 'The host is not available for embedding work' }); return
+          }
           const controller = new AbortController()
           deps.state.activeJob = controller
           const jobId = telemetry.start('embeddings', SEMANTIC_MODEL)
@@ -263,7 +344,7 @@ export function createHandler(deps) {
         if (!deps.jobs) { sendJson(res, 503, { error: 'Durable jobs are not initialized' }); return }
         if (req.method === 'POST' && path === '/v1/jobs') {
           const request = await readJsonBody(req)
-          const vad = request.stage === 'vad' && request.model === 'energy-vad-safety-v1'
+          const vad = request.stage === 'vad' && (deps.capabilities().vadModels ?? ['energy-vad-safety-v1', 'energy-vad-stereo-v2']).includes(request.model)
           const diarization = request.stage === 'diarization' && (pinnedModel(request.model) || request.model === NATIVE_DIARIZATION_MODEL)
           const asr = request.stage === 'transcription' && ASR_MODELS.has(request.model)
           const alignment = request.stage === 'alignment' && request.model === ALIGN_MODEL
@@ -273,15 +354,47 @@ export function createHandler(deps) {
               !deps.capabilities().capabilities.includes(vad ? 'vad' : 'diarize')) {
             sendJson(res, 503, { error: 'The requested model runtime is not ready' }); return
           }
+          if (request.segmentation && !deps.capabilities().asrSegmentation?.includes(request.segmentation)) {
+            sendJson(res, 503, { error: 'Requested ASR windowing is unavailable' }); return
+          }
           sendJson(res, 200, await deps.jobs.create(request, req.headers.authorization)); return
         }
-        const match = /^\/v1\/jobs\/([a-f0-9-]{36})(?:\/(audio|cancel))?$/.exec(path)
+        const match = /^\/v1\/jobs\/([a-f0-9-]{36})(?:\/(audio|cancel|recover|reuse|release))?$/.exec(path)
         if (match) {
           if (req.method === 'GET' && !match[2]) {
             sendJson(res, 200, deps.jobs.view(deps.jobs.get(match[1], req.headers.authorization))); return
           }
-          if (req.method === 'PUT' && match[2] === 'audio') {
+          if (req.method === 'POST' && match[2] === 'release' && deps.jobs.releaseInput) {
+            await deps.jobs.releaseInput(match[1], req.headers.authorization)
+            sendJson(res, 200, { released: true }); return
+          }
+          const reuse = req.method === 'POST' && match[2] === 'reuse' && deps.jobs.reuse
+          if (reuse || (req.method === 'PUT' && match[2] === 'audio')) {
+            if (deps.hostSettings) {
+              const job = deps.jobs.get(match[1], req.headers.authorization)
+              const caps = deps.capabilities()
+              const permitted = job.stage === 'vad' ? caps.capabilities.includes('vad')
+                : job.stage === 'alignment' ? caps.alignmentModels?.includes(job.model)
+                : job.stage === 'transcription' ? caps.asrModels?.includes(job.model)
+                : caps.diarizationModels?.includes(job.model)
+              if (!permitted) { sendJson(res, 503, { error: 'The queued model is unavailable on the selected backend' }); return }
+              if (requiresCuda(job) && !requireCudaCapacity(res)) return
+            }
+            if (reuse) {
+              const body = await readJsonBody(req)
+              sendJson(res, 202, await deps.jobs.reuse(match[1], req.headers.authorization, body?.sourceId)); return
+            }
             sendJson(res, 202, await deps.jobs.upload(match[1], req.headers.authorization, req)); return
+          }
+          if (req.method === 'POST' && match[2] === 'recover') {
+            const body = await readJsonBody(req)
+            if (!body || Object.keys(body).length !== 1 || !Number.isSafeInteger(body.expectedRevision) || body.expectedRevision < 1) {
+              sendJson(res, 400, { error: 'Provide the observed job revision to recover retained audio' }); return
+            }
+            if (!deps.jobs.recover) { sendJson(res, 404, { error: 'Retained input recovery is unavailable' }); return }
+            const job = deps.jobs.get(match[1], req.headers.authorization)
+            if (requiresCuda(job) && !requireCudaCapacity(res)) return
+            sendJson(res, 202, await deps.jobs.recover(match[1], req.headers.authorization, body.expectedRevision)); return
           }
           if (req.method === 'POST' && match[2] === 'cancel') {
             sendJson(res, 200, await deps.jobs.cancel(match[1], req.headers.authorization)); return
@@ -310,6 +423,7 @@ export function createHandler(deps) {
         // a reason to see them.
         const known =
           deps.pairing.accepts(req.headers.authorization) || isLocalRequest(req)
+        const generationProfiles = known ? await deps.generation?.profiles?.() : undefined
         sendJson(res, 200, {
           version: VERSION,
           protocolVersion: deps.jobs ? 1 : undefined,
@@ -322,6 +436,7 @@ export function createHandler(deps) {
           ...(known ? { pairing: pairingReport(deps.pairing) } : {}),
           ...(known && deps.decide ? { decide: deps.decide.report() } : {}),
           ...(known ? { telemetry: telemetry.snapshot() } : {}),
+          ...(generationProfiles ? { generationProfiles } : {}),
           ...(known ? deps.capabilities() : { capabilities: deps.capabilities().capabilities }),
         })
         return
@@ -338,15 +453,22 @@ export function createHandler(deps) {
         return
       }
 
-      // HiDock sends its Hugging Face token; the person never types it here.
+      // Credential setup is separate from pairing and routine health checks.
       if (req.method === 'PUT' && path === '/secrets/hf-token') {
+        if (!req.socket.encrypted && !isLocalRequest(req)) {
+          sendJson(res, 426, { error: 'TLS is required outside loopback' }); return
+        }
         if (!deps.pairing.accepts(req.headers.authorization)) {
           sendJson(res, 401, { error: 'This host does not know that client. Pair it first.' })
           return
         }
         if (!deps.setup) throw Object.assign(new Error('this host takes no token'), { status: 404 })
         const body = await readJsonBody(req)
-        const setup = await deps.setup.receiveToken(body.token)
+        if (preparingAsr || deps.state.activeJob || telemetry.snapshot().activeJobs.length ||
+            ['validating', 'repairing'].includes(deps.setup.report().status)) {
+          sendJson(res, 409, { error: 'Wait until the host is idle before granting provider access' }); return
+        }
+        const setup = await deps.setup.receiveToken(body?.token)
         sendJson(res, 202, { setup })
         return
       }
@@ -386,10 +508,10 @@ export function createHandler(deps) {
           const role = path.slice('/runtime/prepare-'.length)
           const operation = ({ semantic: deps.maintenance?.prepareSemantic, realtime: deps.maintenance?.prepareRealtime,
             generation: deps.maintenance?.prepareGeneration })[role]
-          if (!operation) { sendJson(res, 503, { error: 'Preparation is unavailable' }); return }
+          if (!operation) { sendJson(res, 503, { error: 'Preparation requires the installed Model Host tray' }); return }
           const body = await readJsonBody(req)
           if (Object.keys(body).length) { sendJson(res, 400, { error: 'This operation accepts no caller options' }); return }
-          if (!deps.state.canAdmit() || telemetry.snapshot().activeJobs.length ||
+          if (deps.state.state !== READY || deps.state.activeJob || telemetry.snapshot().activeJobs.length ||
               ['validating', 'repairing'].includes(deps.setup?.report().status)) {
             sendJson(res, 409, { error: 'Wait for active work to finish before preparation' }); return
           }
@@ -401,15 +523,18 @@ export function createHandler(deps) {
           else setTimeout(apply, 20)
           return
         }
-        if (req.method === 'POST' && ['/runtime/prepare-asr', '/runtime/prepare-diarization'].includes(path) && deps.maintenance?.prepareAsr) {
+        if (req.method === 'POST' && ['/runtime/prepare-asr', '/runtime/prepare-diarization'].includes(path)) {
           if (!req.socket.encrypted && !isLocalRequest(req)) {
             sendJson(res, 426, { error: 'TLS is required outside loopback' }); return
+          }
+          if (!deps.maintenance?.prepareAsr) {
+            sendJson(res, 503, { error: 'Preparation requires the installed Model Host tray' }); return
           }
           const body = await readJsonBody(req)
           if (path === '/runtime/prepare-diarization' ? body.model !== NATIVE_DIARIZATION_MODEL : !ASR_MODELS.has(body.model)) {
             sendJson(res, 400, { error: 'Unsupported ASR model' }); return
           }
-          if (!deps.state.canAdmit() || telemetry.snapshot().activeJobs.length ||
+          if (deps.state.state !== READY || deps.state.activeJob || telemetry.snapshot().activeJobs.length ||
               ['validating', 'repairing'].includes(deps.setup?.report().status)) {
             sendJson(res, 409, { error: 'Wait for active work to finish before preparing ASR' }); return
           }
@@ -497,7 +622,7 @@ export function createHandler(deps) {
           sendJson(res, 401, { error: 'This host does not know that client. Pair it first.' })
           return
         }
-        if (!deps.decide) {
+        if (!deps.decide || deps.hostSettings?.allows('cuda') === false) {
           sendJson(res, 404, { error: 'This host does not run decision models.' })
           return
         }
@@ -525,6 +650,7 @@ export function createHandler(deps) {
         if (!deps.state.canAdmit() || telemetry.snapshot().activeJobs.length) {
           sendJson(res, 409, { error: 'Wait for active model work to finish before decisions' }); return
         }
+        if (!requireCudaCapacity(res)) return
         const decisionController = new AbortController()
         deps.state.activeJob = decisionController
         let decisionTeardown
@@ -564,9 +690,10 @@ export function createHandler(deps) {
           })
           return
         }
-        if (deps.setup && !deps.setup.canDiarize()) {
+        if (deps.setup && (!deps.setup.canDiarize() ||
+            (deps.hostSettings && !deps.capabilities().capabilities.includes('diarize')))) {
           sendJson(res, 503, {
-            error: 'The host has not run the voice model yet. HiDock sends it the token when it pairs.',
+            error: 'Voice recognition is unavailable on the selected backend. Review provider access and readiness in Computers.',
             setup: deps.setup.report(),
           })
           return
@@ -583,6 +710,8 @@ export function createHandler(deps) {
           sendJson(res, 429, { error: 'The host is already running a job.', state: 'busy' })
           return
         }
+
+        if (requiresCuda({ stage: 'diarization', model: pinned }) && !requireCudaCapacity(res)) return
 
         // Take the lane HERE, in the same tick as the check above.
         // Reserving it after `await readBody` left a window the length of an
@@ -660,7 +789,8 @@ export function createHostServer(deps) {
       if (!res.headersSent) sendJson(res, 500, { error: 'the host failed to handle that request' })
     })
   })
-  if (deps.realtime) attachRealtimeGateway(server, { ...deps.realtime, state: deps.state, pairing: deps.pairing, telemetry })
+  if (deps.realtime) attachRealtimeGateway(server, { ...deps.realtime, state: deps.state, pairing: deps.pairing, telemetry,
+    cudaAdmission: () => deps.hostSettings?.cudaAdmission(telemetry.snapshot()) })
   server.on('close', () => { telemetry?.stop(); deps.jobs?.close() })
   return server
 }

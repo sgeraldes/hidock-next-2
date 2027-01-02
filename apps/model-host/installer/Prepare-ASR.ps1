@@ -1,7 +1,7 @@
 # Explicit, optional ASR preparation on the worker PC. It never runs on the client.
 [CmdletBinding()]
 param(
-  [ValidateSet('CohereLabs/cohere-transcribe-03-2026', 'microsoft/VibeVoice-ASR', 'nvidia/parakeet-tdt-0.6b-v3', 'Qwen/Qwen3-ASR-0.6B', 'moondream/parakeet-ultra', 'Qwen/Qwen3-ASR-1.7B', 'nvidia/nemotron-3.5-asr-streaming-0.6b', 'OpenMOSS-Team/MOSS-Transcribe-Diarize', 'nvidia/Nemotron-3-Diarization', 'Edge0/Audio8-ASR-Infinite')]
+  [ValidateSet('CohereLabs/cohere-transcribe-03-2026', 'microsoft/VibeVoice-ASR', 'nvidia/parakeet-tdt-0.6b-v3', 'Qwen/Qwen3-ASR-0.6B', 'moondream/parakeet-ultra', 'Qwen/Qwen3-ASR-1.7B', 'nvidia/nemotron-3.5-asr-streaming-0.6b', 'OpenMOSS-Team/MOSS-Transcribe-Diarize', 'nvidia/Nemotron-3-Diarization', 'Edge0/Audio8-ASR-Infinite', 'CohereLabs/cohere-transcribe-2.0', 'CohereLabs/cohere-transcribe-2.0-nano', 'qvac/TranscribePsy2-0.6B-ggufs', 'qvac/TranscribePsy2-250M-EU-sub-ggufs')]
   [string] $Model = 'CohereLabs/cohere-transcribe-03-2026',
   [string] $HostRoot = (Join-Path $env:LOCALAPPDATA 'HiDock Model Host'),
   [switch] $RestartTray
@@ -39,7 +39,17 @@ $env:FFMPEG_PATH = Join-Path $InstallDir 'ffmpeg.exe'
 $secretsFile = Join-Path $HostRoot 'secrets.json'
 if (Test-Path -LiteralPath $secretsFile) { $env:HF_TOKEN = (Get-Content -LiteralPath $secretsFile -Raw | ConvertFrom-Json).hfToken }
 Write-Host 'Installing ASR runtime. Model downloads may require several GB and accepted Hugging Face terms.'
-if ($Model -eq 'Edge0/Audio8-ASR-Infinite') {
+if ($Model -in @('qvac/TranscribePsy2-0.6B-ggufs', 'qvac/TranscribePsy2-250M-EU-sub-ggufs')) {
+  & $PythonExe (Join-Path $InstallDir 'src\prepare_qvac_asr.py') --root $HostRoot --model $Model
+  if ($LASTEXITCODE -ne 0) { throw 'QVAC CPU runtime or checkpoint preparation failed.' }
+} elseif ($Model -in @('CohereLabs/cohere-transcribe-2.0', 'CohereLabs/cohere-transcribe-2.0-nano')) {
+  $CohereSite = Join-Path $HostRoot 'runtime\asr-cohere-v2\site'
+  # Use the base CUDA torch/torchaudio pair and isolate the newer Transformers dependencies.
+  & $PythonExe -m pip install --target $CohereSite --upgrade --only-binary=:all: 'transformers==5.27.0' 'soundfile==0.13.1'
+  if ($LASTEXITCODE -ne 0) { throw 'Isolated Cohere Transcribe 2 runtime installation failed.' }
+  & $PythonExe (Join-Path $InstallDir 'src\prepare_cohere_v2_asr.py') --root $HostRoot --model $Model --site-dir $CohereSite
+  if ($LASTEXITCODE -ne 0) { throw 'Cohere Transcribe 2 checkpoint preparation failed.' }
+} elseif ($Model -eq 'Edge0/Audio8-ASR-Infinite') {
   # Official package supports Python 3.11/3.12 and Torch 2.13; reuse the matched
   # base CUDA torch/torchvision pair, never introduce a second CUDA runtime.
   & $PythonExe -c "import sys,torch; assert (3,11)<=sys.version_info[:2]<(3,13); assert torch.__version__.split('+')[0].startswith('2.13.'); assert torch.cuda.is_available()"

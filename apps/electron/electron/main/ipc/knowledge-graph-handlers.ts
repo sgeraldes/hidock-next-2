@@ -4,6 +4,7 @@
  * Channels:
  *   graph:stats          — node/edge counts by type
  *   graph:ingestAll      — ingest all DB transcripts (incremental)
+ *   graph:ingestRecording — ingest the transcript for one selected recording
  *   graph:ingestFolder   — ingest *.txt/*.md from a folder path
  *   graph:topAttendees   — top attendees for a topic/project name
  *   graph:topSkill       — top skill demonstrators
@@ -12,9 +13,11 @@
  */
 
 import { ipcMain } from 'electron'
+import { z } from 'zod'
 import {
   queryStats,
   ingestFromDbTranscripts,
+  ingestFromRecording,
   ingestFromFolder,
   queryTopAttendees,
   queryTopSkill,
@@ -38,6 +41,8 @@ import {
   deleteGraphNode,
 } from '../services/knowledge-graph-service'
 
+const RecordingIdSchema = z.string().min(1).max(200).refine(id => id.trim().length > 0)
+
 export function registerKnowledgeGraphHandlers(): void {
   ipcMain.handle('graph:stats', async () => {
     try {
@@ -57,6 +62,24 @@ export function registerKnowledgeGraphHandlers(): void {
       const msg = e instanceof Error ? e.message : String(e)
       console.error('[graph:ingestAll] Error:', e)
       return { success: false, error: msg }
+    }
+  })
+
+  ipcMain.handle('graph:ingestRecording', async (_event, recordingId: unknown) => {
+    const parsed = RecordingIdSchema.safeParse(recordingId)
+    if (!parsed.success) {
+      return { success: false, error: 'Select a recording to extract its knowledge graph.' }
+    }
+
+    try {
+      const { ingested, skipped, errors } = await ingestFromRecording(parsed.data)
+      if (errors.length > 0) {
+        return { success: false, error: errors[0].error }
+      }
+      const missing = ingested === 0 && skipped === 0 ? 1 : 0
+      return { success: true, data: { ingested, skipped, missing } }
+    } catch (e: unknown) {
+      return { success: false, error: e instanceof Error ? e.message : 'Could not extract the knowledge graph.' }
     }
   })
 

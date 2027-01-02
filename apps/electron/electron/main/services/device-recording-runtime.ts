@@ -49,7 +49,8 @@ export async function applyExistingDeviceMarkerAnalysis(recordingId: string): Pr
   if (!(await service.getSettings(subject)).automationEnabled) return
   const analysis = getTimelineAnalysis(recordingId)
   if (!isRecordingEligible(recordingId)) return
-  await addAnalysisRecordingMarkers(service, subject, analysis.eventMarkers)
+  const markers = analysis.eventMarkers.flatMap(marker => marker.kind === 'note' ? [] : [{ ...marker, kind: marker.kind }])
+  await addAnalysisRecordingMarkers(service, subject, markers)
 }
 
 /** Associate only after the watcher has assigned the saved WAV its recording ID. */

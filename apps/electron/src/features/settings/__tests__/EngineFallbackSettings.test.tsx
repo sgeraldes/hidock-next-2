@@ -39,6 +39,10 @@ describe('Settings: when transcription fails', () => {
   })
 
   it('moves, removes and adds engines by saving the whole order', async () => {
+    setTranscription({
+      provider: 'gemini',
+      engineChain: ['configured', 'remote:moondream/parakeet-ultra', 'remote:Qwen/Qwen3-ASR-1.7B'],
+    })
     render(<EngineFallbackSettings />)
     const enabled = (name: RegExp | string) => waitFor(() => expect(screen.getByRole('button', { name })).not.toBeDisabled())
     await enabled(/Move Qwen3-ASR 1.7B .* up/)

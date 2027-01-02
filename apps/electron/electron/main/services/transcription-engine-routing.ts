@@ -6,8 +6,14 @@
 
 import { existsSync } from 'fs'
 import { join } from 'path'
-import type { ModelHostHealth } from './model-host-client'
+import { modelHostCheckFailureFromError, type ModelHostCheckResult, type ModelHostHealth } from './model-host-client'
 import type { EngineStep } from './transcription-engine-chain'
+import { CPU_TRANSCRIPTION_ENTRY } from '../../../src/shared/transcription-engines'
+import { VULKAN_ASR_MODEL, VULKAN_PARAKEET_MODEL } from './audio-execution-route'
+
+function localVulkanModel(model?: string) {
+  return model === VULKAN_ASR_MODEL || model === VULKAN_PARAKEET_MODEL ? model : undefined
+}
 
 /** The resolveAudioRoute inputs one chain step replaces. Null for `configured` and `requested` steps. */
 export interface EngineRouteInput {
@@ -15,6 +21,8 @@ export interface EngineRouteInput {
   /** Absent for cloud engines, which ignore it. */
   location?: 'local' | 'remote'
   remoteAsrModel?: string
+  localVulkanModel?: ReturnType<typeof localVulkanModel>
+  forceCpu?: boolean
 }
 
 export function engineRouteInput(step: EngineStep): EngineRouteInput | null {
@@ -23,8 +31,12 @@ export function engineRouteInput(step: EngineStep): EngineRouteInput | null {
       return { provider: 'gemini' }
     case 'remote':
       return { provider: 'remote-worker', location: 'remote', ...(step.model ? { remoteAsrModel: step.model } : {}) }
-    case 'local':
-      return { provider: step.model?.startsWith('microsoft/VibeVoice') ? 'vibevoice' : 'local-asr', location: 'local' }
+    case 'local': {
+      const vulkan = localVulkanModel(step.model)
+      return { provider: step.model?.startsWith('microsoft/VibeVoice') ? 'vibevoice' : 'local-asr', location: 'local',
+        ...(vulkan ? { localVulkanModel: vulkan } : {}),
+        ...(`local:${step.model}` === CPU_TRANSCRIPTION_ENTRY ? { forceCpu: true } : {}) }
+    }
     case 'configured':
     case 'requested':
       return null
@@ -35,7 +47,10 @@ export interface AvailabilityDeps {
   hasGeminiKey(): boolean
   modelHost(): { url?: string; token?: string }
   checkHost(settings: { url: string; token: string }): Promise<ModelHostHealth | null>
+  /** Optional detail-aware probe. Existing health-only callers remain supported. */
+  checkHostDetailed?(settings: { url: string; token: string }): Promise<ModelHostCheckResult>
   localAsrPath(): string | undefined
+  localVulkanUnavailable?(model: string): string | null
   fileExists?(path: string): boolean
 }
 
@@ -51,8 +66,19 @@ export async function engineUnavailableReason(step: EngineStep, deps: Availabili
   if (step.provider === 'remote') {
     const { url, token } = deps.modelHost()
     if (!url?.trim() || !token) return 'No Model Host is paired'
-    const health = await deps.checkHost({ url, token })
-    if (!health) return 'The Model Host is not answering: paused, in use or off'
+    let health: ModelHostHealth | null
+    try {
+      if (deps.checkHostDetailed) {
+        const result = await deps.checkHostDetailed({ url, token })
+        health = result.health
+        if (!health) return result.failure?.message ?? 'The Model Host did not return a valid health response.'
+      } else {
+        health = await deps.checkHost({ url, token })
+        if (!health) return 'The Model Host did not return a health response.'
+      }
+    } catch (error) {
+      return modelHostCheckFailureFromError(error).message
+    }
     if (health.state === 'paused' || health.state === 'stopped') {
       return `The Model Host is ${health.state}${health.reason ? `: ${health.reason}` : ''}`
     }
@@ -63,6 +89,8 @@ export async function engineUnavailableReason(step: EngineStep, deps: Availabili
     }
     return null
   }
+  const vulkan = localVulkanModel(step.model)
+  if (vulkan) return deps.localVulkanUnavailable ? deps.localVulkanUnavailable(vulkan) : 'Local Vulkan ASR is not configured'
   if (step.model?.startsWith('microsoft/VibeVoice')) return null
   const asrPath = deps.localAsrPath()
   if (!asrPath) return 'Local ASR path not configured'

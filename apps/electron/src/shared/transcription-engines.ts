@@ -6,8 +6,13 @@
 
 import { REMOTE_ASR_LABELS, REMOTE_ASR_MODELS } from './asr-models'
 
-/** The measured default (plan 2026-10-16, phase C): the service chosen in Settings, then Parakeet Ultra, then Qwen 1.7B. */
-export const DEFAULT_ENGINE_CHAIN_ENTRIES = ['configured', 'remote:moondream/parakeet-ultra', 'remote:Qwen/Qwen3-ASR-1.7B']
+export const CPU_TRANSCRIPTION_ENTRY = 'local:cpu'
+
+/** The preferred service, then alternate GPU engines, then the local CPU. */
+export const DEFAULT_ENGINE_CHAIN_ENTRIES = [
+  'configured', 'remote:moondream/parakeet-ultra', 'remote:Qwen/Qwen3-ASR-1.7B',
+  'local:nvidia/parakeet-tdt-0.6b-v3', CPU_TRANSCRIPTION_ENTRY
+]
 
 export interface EngineOption {
   value: string
@@ -23,6 +28,9 @@ export const ENGINE_OPTIONS: EngineOption[] = [
   { value: 'local:microsoft/VibeVoice-ASR', label: 'VibeVoice ASR · this computer' },
   { value: 'remote:CohereLabs/cohere-transcribe-03-2026', label: `${REMOTE_ASR_LABELS['CohereLabs/cohere-transcribe-03-2026']} · Model Host` },
   { value: 'local:CohereLabs/cohere-transcribe-03-2026', label: 'Cohere Transcribe · this computer' },
+  { value: 'local:nvidia/parakeet-tdt-0.6b-v3', label: 'Parakeet v3 · local GPU (Vulkan)' },
+  { value: 'local:openai/whisper-large-v3', label: 'Whisper Large v3 · local GPU (Vulkan)' },
+  { value: CPU_TRANSCRIPTION_ENTRY, label: 'CPU · last fallback' },
 ]
 
 export function engineOptionLabel(value: string): string {
@@ -55,8 +63,23 @@ export interface TranscriptionAttemptView {
   attempt: number
   outcome: 'succeeded' | 'failed' | 'skipped-unavailable'
   errorClass?: string
+  reason?: TranscriptionAttemptReason
   message?: string
   startedAt: string
   durationMs: number
   waitedSeconds: number
+}
+
+export type TranscriptionAttemptReason = 'billing-depleted' | 'rate-limited' | 'upload-unconfirmed'
+
+/** Older rows keep the provider's evidence rather than a structured failure reason. */
+export function transcriptionAttemptReason(message: string): TranscriptionAttemptReason | undefined {
+  if (/\b402\b|(?:depleted|exhausted|empty|insufficient).*(?:credit|balance)|(?:credit|balance).*(?:depleted|exhausted|empty|insufficient)/i.test(message)) {
+    return 'billing-depleted'
+  }
+  if (/\b429\b|rate.limit/i.test(message)) return 'rate-limited'
+  if (/(?:upload|receipt).*(?:not confirmed|unconfirmed)|unconfirmed.*(?:upload|receipt)|retained job identity|awaiting-upload/i.test(message)) {
+    return 'upload-unconfirmed'
+  }
+  return undefined
 }

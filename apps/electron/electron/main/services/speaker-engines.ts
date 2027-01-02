@@ -110,3 +110,12 @@ export function resolveSpeakerEngine(config: SpeakerEngineConfig): Exclude<Speak
   }
   return config.modelHostUrl?.trim() ? 'model-host' : 'pyannote-local'
 }
+
+/** The task can change the execution location only after the voice privacy gates pass. */
+export function resolveDiarizationEngine(config: SpeakerEngineConfig & { localAsrDiarize?: boolean }, execution?: string | null) {
+  const engine = resolveSpeakerEngine(config)
+  if (config.localAsrDiarize === false || engine === 'off') return 'off'
+  if (execution === 'remote') return 'model-host'
+  if (execution === 'local' && engine === 'model-host') return 'pyannote-local'
+  return engine
+}

@@ -8,7 +8,7 @@ vi.mock('../database', () => ({
   getTranscriptByRecordingId: vi.fn(), getDatabase: vi.fn(), queryOne: vi.fn(), queryAll: vi.fn(), run: vi.fn()
 }))
 
-import { getCompletedRemoteJob, validateCompletedRemoteJob, type CompletedRemoteJob } from '../remote-job-recovery'
+import { getCompletedRemoteJob, validateCompletedRemoteJob, validateOriginalStereoJob, type CompletedRemoteJob, type CompletedOriginalStereoReceipt } from '../remote-job-recovery'
 
 const result = {
   model: 'Qwen/Qwen3-ASR-1.7B', modelVersion: 'fixture-version', language: 'en', text: 'fixture only',
@@ -52,4 +52,24 @@ it('rejects a completed receipt whose job or audio request differs', () => {
   for (const changed of mismatches) {
     expect(() => validateCompletedRemoteJob(changed, expected)).toThrow()
   }
+})
+
+it('accepts only a hash-matched completed original stereo result with both neutral channels', () => {
+  const receipt: CompletedOriginalStereoReceipt = { kind: 'original-stereo-v1', localRecordingId: expected.remoteRecordingId,
+    expectedRemoteRecordingId: expected.remoteRecordingId, base: 'https://model-host.example', jobId: expected.jobId,
+    sourceAudioHash: expected.audioHash, sourceBytes: expected.bytes, model: expected.model, language: 'auto' }
+  const stereoResult = { ...result, channelMode: 'separate', sourceChannels: 2, sourceAudioSha256: expected.audioHash,
+    audioSeconds: 2, decodedSampleRate: 16000, decodedFrames: 32000, activeChannels: [0, 1],
+    channelResults: [{ sourceChannel: 0, segmentCount: 1, status: 'completed' }, { sourceChannel: 1, segmentCount: 1, status: 'completed' }],
+    segments: [0, 1].map(sourceChannel => ({ start: 0, end: 1, text: 'fixture', speaker: 'Speaker unresolved', sourceChannel,
+      channelRole: 'unknown', channelProvenance: 'unverified' })) }
+  const stereoJob: CompletedRemoteJob = { ...job, language: 'auto', channelMode: 'separate', result: stereoResult,
+    resultHash: createHash('sha256').update(JSON.stringify(stereoResult)).digest('hex') }
+  expect(validateOriginalStereoJob(stereoJob, receipt)).toEqual(stereoResult)
+  for (const altered of [{ ...stereoJob, bytes: stereoJob.bytes + 1 }, { ...stereoJob, recordingId: 'other' },
+    { ...stereoJob, channelMode: 'mixed' as const }, { ...stereoJob, resultHash: 'b'.repeat(64) },
+    { ...stereoJob, activeChannels: [1] }]) expect(() => validateOriginalStereoJob(altered, receipt)).toThrow()
+  const incomplete = { ...stereoResult, channelResults: [stereoResult.channelResults[0]] }
+  expect(() => validateOriginalStereoJob({ ...stereoJob, result: incomplete,
+    resultHash: createHash('sha256').update(JSON.stringify(incomplete)).digest('hex') }, receipt)).toThrow()
 })

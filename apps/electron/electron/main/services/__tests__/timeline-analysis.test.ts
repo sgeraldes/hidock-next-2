@@ -31,6 +31,7 @@ import {
   buildSentimentWindows,
   deriveSentimentSegments,
   deriveEventMarkers,
+  deriveTopicMarkers,
   parseWindowScores,
   getTimelineItemsForRecording,
   getTimelineAnalysis,
@@ -425,6 +426,27 @@ describe('analyzeTimeline (persist + idempotent)', () => {
       'cap3',
       'Migrate the billing service to the new cluster by Friday'
     ])
+  })
+
+  it('persists topics only from timed source phrases and merges a short trailing sentiment window', async () => {
+    const config = await import('../config')
+    const spy = vi.spyOn(config, 'getConfig').mockReturnValue({ ...config.getConfig(), processingTasks: {
+      timeline: { labels: 'topics', minSegmentSeconds: 60 }
+    } })
+    try {
+      run('UPDATE transcripts SET topics = ? WHERE recording_id = ?', [
+        JSON.stringify(['billing service', 'unmentioned roadmap']), 'rec3',
+      ])
+      const scorer = vi.fn(fakeScorer)
+      await analyzeTimeline('rec3', undefined, { scoreWindows: scorer, targetWindowSec: 30 })
+      const result = getTimelineAnalysis('rec3')
+      expect(result.eventMarkers).toEqual([expect.objectContaining({ kind: 'note', label: 'billing service', atSec: 20 })])
+      expect(scorer.mock.calls[0][0].every(window => window.endSec - window.startSec >= 60)).toBe(true)
+      expect(deriveTopicMarkers(['untimed topic'], parseSpeakerTurns(JSON.stringify([{ text: 'untimed topic' }]), true)))
+        .toEqual([])
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('derives, persists, and returns the timeline shape', async () => {

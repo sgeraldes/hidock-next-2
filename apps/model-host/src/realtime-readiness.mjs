@@ -18,3 +18,17 @@ export function readyRealtime(proof, pythonPath, root) {
     proof.partialBeforeCommit===true && proof.cleanShutdown===true && fingerprintMatches(proof.fingerprint,form=>realtimeFingerprint(pythonPath,root,form))) }
   catch { return false }
 }
+
+export function stereoRealtimeFingerprint(pythonPath, root, form = 'lf') {
+  return createHash('sha256').update(realtimeFingerprint(pythonPath, root, form))
+    .update(fingerprintBytes(join(here, 'realtime-stereo.mjs'), form)).digest('hex')
+}
+
+export function readyStereoRealtime(proof, pythonPath, root) {
+  try {
+    return proof?.model === REALTIME_MODEL && proof.device === 'cuda' && proof.testedAt &&
+      proof.isolatedTrackFinals === true && proof.bothPartialsBeforeCommit === true &&
+      proof.cleanShutdown === true && fingerprintMatches(proof.fingerprint,
+        form => stereoRealtimeFingerprint(pythonPath, root, form))
+  } catch { return false }
+}

@@ -18,6 +18,20 @@ import { join as joinPath } from 'path'
 
 // Track calls to updateRecordingStatus
 const mockUpdateRecordingStatus = vi.fn()
+const actionBrain = vi.hoisted(() => ({
+  active: false, get: vi.fn(), chat: vi.fn(), generateCloud: vi.fn(), summary: vi.fn()
+}))
+vi.mock('../brains', async importOriginal => {
+  const actual = await importOriginal<typeof import('../brains')>()
+  return {
+    ...actual,
+    getBrainRegistry: () => actionBrain.active ? { get: actionBrain.get } : actual.getBrainRegistry(),
+    getBrainRouter: () => actionBrain.active ? {
+      chatUntil: actionBrain.summary,
+      canServe: vi.fn(async () => false)
+    } : actual.getBrainRouter()
+  }
+})
 const mockUpdateQueueItem = vi.fn()
 const mockHoldQueueItemForEngine = vi.fn()
 const mockGetQueueItems = vi.fn()
@@ -42,6 +56,12 @@ const mockGenerateContent = vi.fn(async (..._args: unknown[]) => {
   throw new Error('API rate limit exceeded')
 })
 const mockGeminiTranscribeCall = vi.fn()
+const mockGeminiProbeResult = vi.fn()
+const mockGeminiFullResult = vi.fn()
+const mockInspectStoredAudio = vi.fn()
+const mockPrepareStoredAudioChannels = vi.fn()
+const mockCreateQuietAudioSamples = vi.fn()
+const mockQuietProbeCheckpoints = new Map<string, unknown>()
 // What the mocked Gemini engine yields: null keeps the historical rate-limit
 // failure, an Error is thrown, an array is yielded as segments.
 const mockGeminiResult = vi.fn((): any[] | Error | null => null)
@@ -58,7 +78,8 @@ vi.mock('../transcription-completeness-retry', async (importOriginal) => ({
 }))
 const mockAnalyzeAudioPreflight = vi.fn(async (
   _filePath?: string,
-  _durationSeconds?: number | null
+  _durationSeconds?: number | null,
+  _sourceChannel?: number
 ): Promise<any> => ({
   status: 'speech_present' as const,
   durationSeconds: 60,
@@ -117,6 +138,36 @@ function makeFakeChildProcess(stdout: string, code: number = 0) {
   return fakeChild
 }
 
+function makeQuietSampleFixture(channelCount: number, sourceSha256: string) {
+  const channels = Array.from({ length: channelCount }, (_, channelIndex) => ({
+    channelIndex,
+    windows: [0, 1].map((windowIndex) => {
+      const sampleStart = windowIndex * 240000
+      const sampleEnd = sampleStart + 240000
+      return {
+        sourceSha256,
+        channelIndex,
+        sampleRate: 16000 as const,
+        sampleStart,
+        sampleEnd,
+        windowStart: sampleStart / 16000,
+        windowEnd: sampleEnd / 16000,
+        rms: 0.01,
+        sampleSha256: `${channelIndex}${windowIndex}`.padEnd(64, 'a').slice(0, 64),
+        materialize: vi.fn(async () => ({
+          clipPath: `fixture-probe-${channelIndex}-${windowIndex}.wav`,
+          sampleStart,
+          sampleEnd,
+          sampleRate: 16000 as const,
+          // The materialized SHA hashes the WAV container, not the PCM digest.
+          sha256: 'f'.repeat(64)
+        }))
+      }
+    })
+  }))
+  return { sourceSha256, channels, cleanup: vi.fn(async () => undefined) }
+}
+
 let mockConfig = {
   transcription: {
     provider: 'gemini',
@@ -145,6 +196,8 @@ vi.mock('../database', () => ({
   getOwnedProcessingRuns: vi.fn(() => new Map()),
   addToQueue: (...args: any[]) => mockAddToQueue(...args),
   getRecordingById: (...args: any[]) => mockGetRecordingById(...args),
+  runInTransaction: vi.fn((callback: () => unknown) => callback()),
+  updateRecordingDuration: vi.fn(),
   updateRecordingStatus: (...args: any[]) => mockUpdateRecordingStatus(...args),
   updateRecordingTranscriptionStatus: (...args: any[]) => mockUpdateRecordingStatus(...args),
   retireGeneratedContentForNoSpeech: vi.fn(),
@@ -206,11 +259,8 @@ vi.mock('../recording-eligibility', () => ({
 // File inspection/state persistence are separate real-boundary suites. These
 // legacy orchestration fixtures intentionally use nonexistent mono file paths.
 vi.mock('../stored-audio-channels', () => ({
-  inspectStoredAudio: vi.fn(async () => ({
-    container: 'wav', codec: 'pcm_s16le', channels: 1, sampleRate: 16000,
-    durationSeconds: 60, durationSource: 'decoded-frames', originalSha256: 'a'.repeat(64)
-  })),
-  prepareStoredAudioChannels: vi.fn(async () => { throw new Error('Unexpected channel preparation in mono fixture') })
+  inspectStoredAudio: (...args: unknown[]) => mockInspectStoredAudio(...args),
+  prepareStoredAudioChannels: (...args: unknown[]) => mockPrepareStoredAudioChannels(...args)
 }))
 vi.mock('../recorded-audio-state', () => ({
   RecordedAudioState: class {
@@ -223,8 +273,8 @@ vi.mock('../recorded-audio-state', () => ({
 }))
 
 vi.mock('../audio-preflight', () => ({
-  analyzeAudioPreflight: (filePath: string, durationSeconds?: number | null) =>
-    mockAnalyzeAudioPreflight(filePath, durationSeconds)
+  analyzeAudioPreflight: (filePath: string, durationSeconds?: number | null, _shouldContinue?: unknown,
+    options?: { sourceChannel?: number }) => mockAnalyzeAudioPreflight(filePath, durationSeconds, options?.sourceChannel)
 }))
 
 // The stored audio profile the gate reads before any provider call. Default
@@ -280,17 +330,65 @@ vi.mock('@google/generative-ai', () => ({
   }))
 }))
 
-// Mock @hidock/transcription so GeminiEngine throws fast (avoids real network calls
-// in tests). GeminiEngine moved the transcription provider dispatch from inline
-// @google/generative-ai calls into the package; mocking it here keeps the
-// orchestration tests fast and deterministic.
-vi.mock('@hidock/transcription', () => {
-  const mockGeminiTranscribe = async function* (_audio: unknown, options?: { shouldGenerate?: () => boolean }) {
+// Use the real proof classifier and errors, with a deterministic Gemini engine
+// and bounded audio sampler so orchestration tests never call a provider.
+vi.mock('@hidock/transcription', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@hidock/transcription')>()
+  class ProbeInconclusiveError extends Error {
+    readonly automaticRetryAllowed = false
+  }
+  class NoSpeechDetectedError extends Error {
+    constructor(message = 'No intelligible speech was detected in the recording',
+      readonly probeNoWordsProof?: any) {
+      super(message)
+      this.name = 'NoSpeechDetectedError'
+    }
+  }
+  const probeContextIdentity = (context: any) => JSON.stringify(context)
+  const createValidatedNoWordsProof = (context: any, schema: string) => ({
+    kind: 'validated-provider-no-words',
+    provider: String(context.provider).trim().toLowerCase(),
+    model: context.model,
+    schema,
+    contextIdentity: probeContextIdentity(context)
+  })
+  const classifyProbeProviderResult = (input: readonly unknown[] | string, error: unknown, context: any) => {
+    const proof = (error as any)?.probeNoWordsProof
+    if (error && proof?.provider === context.provider.trim().toLowerCase() && proof.model === context.model &&
+        proof.contextIdentity === probeContextIdentity(context) &&
+        (input === '' || (Array.isArray(input) && input.length === 0))) return { kind: 'valid-no-words', proof }
+    if (error) throw new ProbeInconclusiveError('Provider probe failed', { cause: error })
+    if (typeof input === 'string' && /[\p{L}\p{N}]/u.test(input)) return { kind: 'words' }
+    throw new ProbeInconclusiveError('Provider probe was empty or malformed')
+  }
+  const mockGeminiTranscribe = async function* (_audio: unknown, options?: any) {
     mockGeminiTranscribeCall(options?.shouldGenerate, options)
+    if (options?.probeContext) {
+      const response = await mockGeminiProbeResult(options)
+      if (response instanceof Error) throw response
+      if (response?.kind === 'valid-no-words') {
+        throw new NoSpeechDetectedError('Fixture validated provider no-words response',
+          createValidatedNoWordsProof(options.probeContext,
+            response.schema ?? 'gemini-interactions-transcript-v1'))
+      }
+      if (response?.kind === 'words') {
+        yield { speaker: 'Speaker 1', startTime: 0, endTime: 2, text: response.text ?? 'sample words' }
+        return
+      }
+      if (response?.kind === 'empty') throw new NoSpeechDetectedError('Fixture generic empty response')
+      throw new Error('Fixture provider timeout')
+    }
+    // Tests that script the yielded segments set mockGeminiResult; the rest use the full-source fixture.
     const result = mockGeminiResult()
     if (result instanceof Error) throw result
-    if (!result) throw new Error('API rate limit exceeded')
-    for (const segment of result) yield segment
+    if (result) {
+      for (const segment of result) yield segment
+      return
+    }
+    const response = await mockGeminiFullResult(options)
+    if (response instanceof Error) throw response
+    if (!response || typeof response.text !== 'string') throw new Error('Fixture full-source provider failure')
+    yield { speaker: 'Speaker 1', startTime: 0, endTime: 10, text: response.text }
   }
   function GeminiEngine(_options: { apiKey: string; model?: string; language?: string }) {
     return {
@@ -300,23 +398,13 @@ vi.mock('@hidock/transcription', () => {
       transcribe: mockGeminiTranscribe
     }
   }
-  // transcription.ts imports TranscriptionCancelledError (round-45 ADV43-1) to map
-  // an in-engine eligibility abort to a cancelled outcome; the mock must export it
-  // as a real class so `e instanceof TranscriptionCancelledError` is callable.
-  class TranscriptionCancelledError extends Error {
-    constructor(message = 'Transcription cancelled: source is no longer eligible for AI processing') {
-      super(message)
-      this.name = 'TranscriptionCancelledError'
-    }
-  }
-  class NoSpeechDetectedError extends Error {
-    constructor(message = 'No intelligible speech was detected in the recording') {
-      super(message)
-      this.name = 'NoSpeechDetectedError'
-    }
-  }
-  return { GeminiEngine, NoSpeechDetectedError, TranscriptionCancelledError }
+  return { ...actual, GeminiEngine, ProbeInconclusiveError, NoSpeechDetectedError,
+    classifyProbeProviderResult, createValidatedNoWordsProof, probeContextIdentity }
 })
+
+vi.mock('../quiet-audio-samples', () => ({
+  createQuietAudioSamples: (...args: unknown[]) => mockCreateQuietAudioSamples(...args)
+}))
 
 // Mock fs - simple approach that works in jsdom environment
 vi.mock('fs', async (importOriginal) => {
@@ -364,6 +452,17 @@ describe('Transcription Service', () => {
     // clearAllMocks keeps mockReturnValue impls, so re-assert the defaults so an
     // INC-2/INC3 test that flips them cannot leak into others.
     mockInsertTranscript.mockReset()
+    mockGeminiTranscribeCall.mockReset()
+    mockQuietProbeCheckpoints.clear()
+    mockGeminiProbeResult.mockReset().mockResolvedValue({ kind: 'valid-no-words' })
+    mockGeminiFullResult.mockReset().mockRejectedValue(new Error('API rate limit exceeded'))
+    mockInspectStoredAudio.mockReset().mockResolvedValue({
+      container: 'wav', codec: 'pcm_s16le', channels: 1, sampleRate: 16000,
+      durationSeconds: 60, durationSource: 'decoded-frames', originalSha256: 'a'.repeat(64)
+    })
+    mockPrepareStoredAudioChannels.mockReset().mockRejectedValue(new Error('Unexpected channel preparation in mono fixture'))
+    mockCreateQuietAudioSamples.mockReset().mockImplementation(async ({ layout }: any) =>
+      makeQuietSampleFixture(layout.channels, layout.originalSha256))
     mockIsRecordingProcessable.mockReturnValue(true)
     mockIsRecordingEligible.mockReturnValue(true)
     mockGenerateContent.mockRejectedValue(new Error('API rate limit exceeded'))
@@ -442,7 +541,7 @@ describe('Transcription Service', () => {
         stopTranscriptionProcessor()
       }
 
-      expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledTimes(2)
       expect(mockGenerateContent).not.toHaveBeenCalled()
       expect(mockExecFile).not.toHaveBeenCalled()
       expect(mockInsertTranscript).not.toHaveBeenCalled()
@@ -506,7 +605,7 @@ describe('Transcription Service', () => {
 
       expect(mockAnalyzeAudioPreflight).toHaveBeenCalled()
       expect(vi.mocked(database.retireGeneratedContentForNoSpeech)).toHaveBeenCalledWith('rec-bad-ai')
-      expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledTimes(2)
       expect(mockGenerateContent).not.toHaveBeenCalled()
       expect(mockInsertTranscript).not.toHaveBeenCalled()
       expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-bad-ai', 'no_speech')
@@ -560,34 +659,82 @@ describe('Transcription Service', () => {
       }
     })
 
-    it('with fallback on, a failed engine moves to the next and the error lists every attempt', { timeout: 20000 }, async () => {
-      // The Gemini mock fails with a rate limit. Without a paired Model Host both
-      // measured fallbacks are skipped, and each step is recorded (16-oct-2026).
-      Object.assign(mockConfig.transcription, { engineFallbackEnabled: true, engineRetries: { transient: 0, quota: 0, unknown: 0 }, modelHostUrl: '' })
+    it('checks every fallback after rate limiting and holds the recording if none can take it', { timeout: 20000 }, async () => {
+      Object.assign(mockConfig.transcription, { engineFallbackEnabled: true, engineRetries: { transient: 0, quota: 0, unknown: 0 },
+        modelHostUrl: '', localAsrPath: '' })
       mockGetQueueItems.mockReturnValue([{ id: 'queue-2', recording_id: 'rec-123', filename: 'test.wav', status: 'pending', attempts: 0 }])
       mockGetRecordingById.mockReturnValue({ id: 'rec-123', filename: 'test.wav', file_path: '/recordings/test.wav', status: 'complete' })
-      const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
+      const { startTranscriptionProcessor, stopTranscriptionProcessor, resetEngineWait } = await import('../transcription')
       startTranscriptionProcessor()
       try {
         await vi.waitFor(() => {
-          const failed = mockUpdateQueueItem.mock.calls.find((call: any[]) => call[0] === 'queue-2' && call[1] === 'failed')
-          expect(failed?.[2]).toContain('configured:gemini #1 failed (quota); remote:moondream/parakeet-ultra #0 skipped-unavailable (unavailable); remote:Qwen/Qwen3-ASR-1.7B #0 skipped-unavailable')
+          expect(mockHoldQueueItemForEngine).toHaveBeenCalledWith('queue-2', expect.stringContaining('Waiting for a transcription engine'))
         }, { timeout: 15000, interval: 25 })
         expect(mockRecordTranscriptionAttempt.mock.calls.map((call: any[]) => [call[0], call[1], call[2].engine, call[2].outcome])).toEqual([
           ['rec-123', 'queue-2', 'configured:gemini', 'failed'],
           ['rec-123', 'queue-2', 'remote:moondream/parakeet-ultra', 'skipped-unavailable'],
           ['rec-123', 'queue-2', 'remote:Qwen/Qwen3-ASR-1.7B', 'skipped-unavailable'],
+          ['rec-123', 'queue-2', 'local:nvidia/parakeet-tdt-0.6b-v3', 'skipped-unavailable'],
+          ['rec-123', 'queue-2', 'local:cpu', 'skipped-unavailable'],
         ])
         expect(mockRecordTranscriptionAttempt.mock.calls[1][2].message).toBe('No Model Host is paired')
       } finally {
         stopTranscriptionProcessor()
+        resetEngineWait()
       }
     })
+
+    it.each(['gemini', 'local-asr'])(
+      'an unavailable configured %s engine does not bypass the fallback chain',
+      { timeout: 20000 },
+      async (provider) => {
+        Object.assign(mockConfig.transcription, {
+          provider,
+          geminiApiKey: '',
+          localAsrPath: '',
+          transcriptionExecution: 'remote',
+          engineFallbackEnabled: true,
+          engineRetries: { transient: 0, quota: 0, unknown: 0 },
+          modelHostUrl: '',
+          modelHostToken: ''
+        })
+        const item = {
+          id: `queue-unavailable-${provider}`, recording_id: 'rec-123',
+          filename: 'test.wav', status: 'pending', attempts: 0
+        }
+        mockGetQueueItems.mockImplementation((status?: string) => status === 'pending' ? [item] : [])
+        mockGetRecordingById.mockReturnValue({
+          id: 'rec-123', filename: 'test.wav', file_path: '/recordings/test.wav', status: 'complete'
+        })
+        const { startTranscriptionProcessor, stopTranscriptionProcessor, resetEngineWait } = await import('../transcription')
+        startTranscriptionProcessor()
+        try {
+          // Since 27-nov-2026 a recording no engine can take waits for one instead of failing.
+          await vi.waitFor(() => {
+            expect(mockHoldQueueItemForEngine.mock.calls.some((call) => call[0] === item.id)).toBe(true)
+          }, { timeout: 15000, interval: 25 })
+          expect(mockUpdateQueueItem.mock.calls.some((call) => call[0] === item.id && call[1] === 'failed')).toBe(false)
+          // No provider is available in this isolated fixture. Every candidate
+          // must still receive an availability decision recorded by the chain.
+          expect(mockRecordTranscriptionAttempt.mock.calls.map((call) => call[2].engine)).toEqual([
+            `configured:${provider}`, 'remote:moondream/parakeet-ultra', 'remote:Qwen/Qwen3-ASR-1.7B',
+            'local:nvidia/parakeet-tdt-0.6b-v3', 'local:cpu'
+          ])
+          expect(mockRecordTranscriptionAttempt.mock.calls[1][2].message).toBe('No Model Host is paired')
+          expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+          expect(mockExecFile).not.toHaveBeenCalled()
+        } finally {
+          stopTranscriptionProcessor()
+          resetEngineWait()
+        }
+      }
+    )
 
     it('waits instead of failing when no engine can take the recording, and does not call Gemini again with a refused key', { timeout: 20000 }, async () => {
       // 27-nov-2026: Gemini answered 402 (prepaid credits depleted) and no Model Host was usable.
       // Five recordings failed with automatic retry disabled; they should have waited.
-      Object.assign(mockConfig.transcription, { engineFallbackEnabled: true, engineRetries: { transient: 0, quota: 0, unknown: 0 }, modelHostUrl: '' })
+      Object.assign(mockConfig.transcription, { engineFallbackEnabled: true, engineRetries: { transient: 0, quota: 0, unknown: 0 },
+        modelHostUrl: '', localAsrPath: '' })
       mockGeminiResult.mockReturnValue(new Error('{"error":{"code":402,"message":"Your prepayment credits are depleted.","status":"RESOURCE_EXHAUSTED"}}'))
       const rows = [
         { id: 'queue-w1', recording_id: 'rec-123', filename: 'test.wav', status: 'pending', attempts: 0, retry_count: 0 },
@@ -611,7 +758,8 @@ describe('Transcription Service', () => {
         // An explicit run looks at the engines again, but the refused key is skipped: no second Gemini call.
         await processQueueManually()
         expect(mockGeminiTranscribeCall.mock.calls.length).toBe(geminiCalls)
-        expect(mockRecordTranscriptionAttempt.mock.calls.at(-3)?.[2]).toMatchObject({ engine: 'configured:gemini', outcome: 'skipped-unavailable' })
+        expect(mockRecordTranscriptionAttempt.mock.calls.findLast(call => call[2].engine === 'configured:gemini')?.[2])
+          .toMatchObject({ engine: 'configured:gemini', outcome: 'skipped-unavailable' })
         expect(mockUpdateQueueItem.mock.calls.some((call: any[]) => call[1] === 'failed')).toBe(false)
       } finally {
         mockGetQueueItems.mockReset()
@@ -701,6 +849,10 @@ describe('Transcription Service', () => {
     /** MPEG-2 Layer III, 64 kbps, 16 kHz: a 4-byte header every 288 bytes =
      *  8000 bytes per second, the device's own format. */
     function writeMpegClip(name: string, seconds: number): string {
+      // Keep the mocked decoded length aligned with the long retry fixtures.
+      if (seconds > 60) mockInspectStoredAudio.mockResolvedValue({
+        channels: 1, durationSeconds: seconds, durationSource: 'decoded-frames', originalSha256: 'a'.repeat(64)
+      })
       const frameBytes = 288
       const frames = Math.round((seconds * 8000) / frameBytes)
       const out = Buffer.alloc(frames * frameBytes)
@@ -770,6 +922,110 @@ describe('Transcription Service', () => {
           minimumDurationSeconds: 10
         }
       })
+    })
+
+    it('completes null recordings automatically before ASR and preserves historical content', async () => {
+      queueOne('rec-clicks', writeMpegClip('clicks.wav', 600))
+      const database = await import('../database')
+      mockInspectStoredAudio.mockImplementationOnce(async (_path, options) => {
+        options.checkNullAudio.report({ category: 'noise', duration: 600 })
+        return { channels: 1, durationSeconds: 600, originalSha256: 'd'.repeat(64) }
+      })
+      await runQueueUntil(() => {
+        expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-clicks', 'completed')
+      })
+      expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-clicks', 'no_speech')
+      expect(mockAnalyzeAudioPreflight).not.toHaveBeenCalled()
+      expect(mockCreateQuietAudioSamples).not.toHaveBeenCalled()
+      expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+      expect(mockGenerateContent).not.toHaveBeenCalled()
+      expect(mockInsertTranscript).not.toHaveBeenCalled()
+      expect(database.retireGeneratedContentForNoSpeech).not.toHaveBeenCalled()
+      expect(database.completeProcessingRun).toHaveBeenCalledWith('run-vad', expect.objectContaining({
+        qualityStatus: 'no_speech', quality: expect.objectContaining({ reasonCodes: ['audio_noise'] })
+      }))
+    })
+
+    it.each([
+      { lane: 'automatic', category: 'silent', status: 'completed' },
+      { lane: 'owner retry', category: 'silent', status: 'completed', ownerRequested: true },
+      { lane: 'provider override', category: 'silent', status: 'completed', provider: 'gemini' },
+      { lane: 'automatic', category: 'quiet-floor', status: 'failed' },
+      { lane: 'owner retry', category: 'quiet-floor', status: 'failed', ownerRequested: true },
+      { lane: 'provider override', category: 'quiet-floor', status: 'failed', provider: 'gemini' }
+    ])('handles stereo $category before external ASR during $lane', async ({ category, status, ownerRequested, provider }) => {
+      queueOne('rec-stereo-floor', writeMpegClip('stereo-floor.wav', 25), provider, ownerRequested)
+      mockInspectStoredAudio.mockImplementationOnce(async (_path, options) => {
+        options.checkNullAudio.report({ category, duration: 24.588 })
+        return { container: 'mp3', channels: 2, durationSeconds: 24.59, originalSha256: 'd'.repeat(64) }
+      })
+      const database = await import('../database')
+
+      await runQueueUntil(() => {
+        if (status === 'completed') expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-stereo-floor', status)
+        else expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-stereo-floor', status,
+          expect.stringMatching(/quiet stationary audio floor.*automatic retry disabled/s))
+      })
+
+      const silent = category === 'silent'
+      expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-stereo-floor', silent ? 'no_speech' : 'error')
+      expect(mockAnalyzeAudioPreflight).not.toHaveBeenCalled()
+      expect(mockCreateQuietAudioSamples).not.toHaveBeenCalled()
+      expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+      expect(mockGenerateContent).not.toHaveBeenCalled()
+      expect(mockInsertTranscript).not.toHaveBeenCalled()
+      expect(database.retireGeneratedContentForNoSpeech).not.toHaveBeenCalled()
+      expect(database.completeProcessingRun).toHaveBeenCalledWith('run-vad', expect.objectContaining({
+        qualityStatus: silent ? 'no_speech' : 'inconclusive',
+        quality: expect.objectContaining({ reasonCodes: [silent ? 'audio_silent' : 'audio_quiet_floor'] })
+      }))
+    })
+
+
+    it.each(['empty', 'words'])('tries only local speech checks after an external hold, with local %s', async kind => {
+      queueOne('rec-local-floor', writeMpegClip('local-floor.wav', 25))
+      Object.assign(mockConfig.transcription, {
+        recordedAudioChannelMode: 'mixed',
+        engineFallbackEnabled: true,
+        engineChain: ['configured', 'remote:moondream/parakeet-ultra', 'local:cpu'],
+        modelHostUrl: 'https://unused.invalid',
+        modelHostToken: 'unused-test-token'
+      })
+      mockInspectStoredAudio.mockImplementation(async (_path, options) => {
+        options.checkNullAudio.report({ category: 'quiet-floor', duration: 24.588 })
+        return { container: 'mp3', channels: 2, durationSeconds: 24.59, originalSha256: 'd'.repeat(64) }
+      })
+      mockAnalyzeAudioPreflight.mockResolvedValue({
+        status: 'no_speech', durationSeconds: 24.59, silenceSeconds: 24.59, nonSilentSeconds: 0,
+        nonSilentRatio: 0, meanVolumeDb: -67, maxVolumeDb: -50, silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25, activityIntervals: [], reasonCodes: ['audio_silent']
+      })
+      mockExecFile.mockImplementation(() => makeFakeChildProcess(JSON.stringify({
+        text: kind === 'empty' ? '' : 'Palabras sin corroborar',
+        segments: [],
+        language: 'es'
+      })))
+      const fetch = vi.fn().mockRejectedValue(new Error('External request attempted for a quiet audio floor'))
+      vi.stubGlobal('fetch', fetch)
+      try {
+        await runQueueUntil(() => {
+          if (kind === 'empty') expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-local-floor', 'completed')
+          else expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-local-floor', 'failed',
+            expect.stringMatching(/local speech checks could not resolve.*automatic retry disabled/s))
+        })
+        expect(mockRecordTranscriptionAttempt.mock.calls.map(call => [call[2].engine, call[2].outcome])).toEqual([
+          ['configured:gemini', 'failed'],
+          ['remote:moondream/parakeet-ultra', 'skipped-unavailable'],
+          ['local:cpu', kind === 'empty' ? 'succeeded' : 'failed'],
+        ])
+        expect(mockExecFile).toHaveBeenCalledTimes(kind === 'empty' ? 4 : 2)
+        expect(fetch).not.toHaveBeenCalled()
+        expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+        expect(mockInsertTranscript).not.toHaveBeenCalled()
+      } finally {
+        mockExecFile.mockReset()
+        vi.unstubAllGlobals()
+      }
     })
 
     it('sends a 30-second clip to the transcriber as before', async () => {
@@ -886,15 +1142,18 @@ describe('Transcription Service', () => {
       expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith('rec-empty', 'no_speech')
     })
 
-    it('keeps a provider no-speech verdict for 121 seconds of energy without independent speech', async () => {
+    it('treats a provider no-speech answer over 121 seconds of energy as inconclusive, never no_speech', async () => {
+      // Only the local duration, profile and VAD gates establish no_speech. With no
+      // independent speech evidence the provider's empty answer is an engine failure.
       queueOne('rec-tone', writeMpegClip('tone.wav', 121), 'gemini')
       mockAnalyzeAudioPreflight.mockResolvedValue({ status: 'speech_present', durationSeconds: 121,
         nonSilentSeconds: 121, nonSilentRatio: 1, activityIntervals: [{ start: 0, end: 121 }] })
       mockGeminiResult.mockReturnValue([])
-      await runQueueUntil(() => expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-tone', 'completed'))
+      await runQueueUntil(() => expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-tone', 'failed',
+        expect.stringContaining('inconclusive without independent local silence evidence')))
       expect(mockSmallerRetry).not.toHaveBeenCalled()
       expect(mockInsertTranscript).not.toHaveBeenCalled()
-      expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-tone', 'no_speech')
+      expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith('rec-tone', 'no_speech')
     })
 
     it('rebases retry provider context to speech at local seconds 60-300', async () => {
@@ -1004,7 +1263,7 @@ describe('Transcription Service', () => {
   // run over 0.61 s) carried a 2,554-word invented transcript and a summary.
   // The stored audio profile already said "noise". The ffmpeg preflight calls
   // anything with 3 s of activity speech, so the profile decides first.
-  describe('noise and silence skip the transcriber', () => {
+  describe('noise and silence require two provider no-words proofs', () => {
     let gateDir: string
 
     beforeAll(() => {
@@ -1075,34 +1334,71 @@ describe('Transcription Service', () => {
       }
     }
 
-    it('ends a noise-only recording as no_speech with the audio reason, before ffmpeg or any provider', async () => {
+    function queueBatch(recordingId: string, filePath: string, count: number): void {
+      const queueItems = Array.from({ length: count }, (_, index) => ({
+        id: `queue-${recordingId}-${index}`,
+        recording_id: recordingId,
+        filename: `${recordingId}.hda`,
+        status: 'pending',
+        attempts: 0
+      }))
+      mockGetQueueItems.mockImplementation((status?: string) => status === 'pending'
+        ? queueItems.filter(item => !mockUpdateQueueItem.mock.calls.some(call =>
+          call[0] === item.id && ['failed', 'completed', 'cancelled'].includes(String(call[1]))))
+        : [])
+      mockGetRecordingById.mockReturnValue({
+        id: recordingId, filename: `${recordingId}.hda`, file_path: filePath,
+        duration_seconds: 60, date_recorded: '2026-10-29T11:00:00.000Z', status: 'none'
+      })
+    }
+
+    async function runBatchUntilCompleted(recordingId: string, count: number): Promise<void> {
+      const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
+      startTranscriptionProcessor()
+      try {
+        await vi.waitFor(() => {
+          for (let index = 0; index < count; index++) {
+            expect(mockUpdateQueueItem).toHaveBeenCalledWith(`queue-${recordingId}-${index}`, 'completed')
+          }
+        }, { timeout: 15000, interval: 25 })
+      } finally {
+        stopTranscriptionProcessor()
+      }
+    }
+
+    it('ends a noise-only recording as no_speech only after two validated no-words probes', async () => {
       queueOne('rec-noise', writeMinute('noise.hda'))
       mockAudioProfileForTranscription.mockResolvedValue(profile('noise', 3.74))
+      mockAnalyzeAudioPreflight.mockResolvedValue({
+        status: 'no_speech', durationSeconds: 1200, silenceSeconds: 1199, nonSilentSeconds: 1,
+        nonSilentRatio: 1 / 1200, meanVolumeDb: -50, maxVolumeDb: -5, silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25, activityIntervals: [], reasonCodes: ['insufficient_sustained_audio_activity']
+      })
       const database = await import('../database')
 
       await runQueueUntil(() => {
         expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-noise', 'completed')
       })
 
-      expect(mockAnalyzeAudioPreflight).not.toHaveBeenCalled()
-      expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+      expect(mockAnalyzeAudioPreflight).toHaveBeenCalled()
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledTimes(2)
       expect(mockGenerateContent).not.toHaveBeenCalled()
       expect(mockInsertTranscript).not.toHaveBeenCalled()
       expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-noise', 'no_speech')
       expect(vi.mocked(database.retireGeneratedContentForNoSpeech)).toHaveBeenCalledWith('rec-noise')
       expect(vi.mocked(database.createProcessingRun)).toHaveBeenCalledWith(
-        expect.objectContaining({ recordingId: 'rec-noise', stage: 'vad', tool: 'audio-profile', execution: 'local' })
+        expect.objectContaining({ recordingId: 'rec-noise', stage: 'vad', tool: 'ffmpeg-silencedetect', execution: 'local' })
       )
       const completion = vi.mocked(database.completeProcessingRun).mock.calls.find(([id]) => id === 'run-vad')
       expect(completion?.[1]).toMatchObject({
         qualityStatus: 'no_speech',
         quality: {
-          status: 'no_speech',
-          reasonCodes: ['audio_noise'],
-          category: 'noise',
-          soundSeconds: 3.74,
-          durationSeconds: 789.48,
-          longestSoundSeconds: 0.61
+          quietAudioProof: {
+            status: 'proven-no-speech',
+            requiredValidNegativeWindowsPerExcludedChannel: 2,
+            channels: [{ channelIndex: 0, outcome: 'proven-no-words', windowsChecked: 2 }]
+          },
+          profileSkipCandidate: { reasonCodes: ['audio_noise'], category: 'noise', soundSeconds: 3.74 }
         }
       })
     })
@@ -1110,15 +1406,168 @@ describe('Transcription Service', () => {
     it('ends a silent recording with the silent reason', async () => {
       queueOne('rec-silent', writeMinute('silent.hda'))
       mockAudioProfileForTranscription.mockResolvedValue(profile('silent', 0))
+      mockAnalyzeAudioPreflight.mockResolvedValue({
+        status: 'no_speech', durationSeconds: 60, silenceSeconds: 60, nonSilentSeconds: 0,
+        nonSilentRatio: 0, meanVolumeDb: -90, maxVolumeDb: -90, silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25, activityIntervals: [], reasonCodes: ['audio_silent']
+      })
       const database = await import('../database')
 
       await runQueueUntil(() => {
         expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-silent', 'completed')
       })
 
-      expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledTimes(2)
       const completion = vi.mocked(database.completeProcessingRun).mock.calls.find(([id]) => id === 'run-vad')
-      expect(completion?.[1]).toMatchObject({ quality: { reasonCodes: ['audio_silent'] } })
+      expect(completion?.[1]).toMatchObject({ quality: { quietAudioProof: { status: 'proven-no-speech' } } })
+    })
+
+    it('rescues mono full-source ASR after a positive sample and does not persist sample text', async () => {
+      queueOne('rec-low-level-rescue', writeMinute('low-level-rescue.hda'))
+      mockAudioProfileForTranscription.mockResolvedValue(profile('noise', 3.74))
+      mockAnalyzeAudioPreflight.mockResolvedValue({
+        status: 'no_speech', durationSeconds: 60, silenceSeconds: 60, nonSilentSeconds: 0,
+        nonSilentRatio: 0, meanVolumeDb: -90, maxVolumeDb: -90, silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25, activityIntervals: [], reasonCodes: ['audio_silent']
+      })
+      mockGeminiProbeResult.mockResolvedValue({ kind: 'words', text: 'sample-only hallucinated phrase' })
+      mockGeminiFullResult.mockResolvedValue({ text: 'full-source confirmed conversation' })
+      const database = await import('../database')
+
+      await runQueueUntil(() => {
+        expect(mockInsertTranscript).toHaveBeenCalledWith(expect.objectContaining({ recording_id: 'rec-low-level-rescue' }))
+      })
+
+      const stored = mockInsertTranscript.mock.calls[0][0]
+      expect(stored.full_text).toContain('full-source confirmed conversation')
+      expect(stored.full_text).not.toContain('sample-only hallucinated phrase')
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledTimes(2)
+      const [probeOptions, fullOptions] = mockGeminiTranscribeCall.mock.calls.map(call => call[1])
+      expect(probeOptions.probeContext).toMatchObject({ channelIndex: 0, sourceSha256: 'a'.repeat(64) })
+      expect(fullOptions.probeContext).toBeUndefined()
+      expect(fullOptions.speechIntervals).toBeUndefined()
+      expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith('rec-low-level-rescue', 'no_speech')
+      const vad = vi.mocked(database.completeProcessingRun).mock.calls.find(([id]) => id === 'run-vad')?.[1]
+      expect(vad).toMatchObject({
+        qualityStatus: 'inconclusive',
+        quality: { quietAudioProof: { status: 'candidate-words-unconfirmed', channels: [{ outcome: 'words' }] } }
+      })
+    })
+
+    it('does not persist no_speech when the first bounded probe fails; it does not resend that probe', async () => {
+      queueOne('rec-probe-error', writeMinute('probe-error.hda'))
+      mockAnalyzeAudioPreflight.mockResolvedValue({
+        status: 'no_speech', durationSeconds: 60, silenceSeconds: 60, nonSilentSeconds: 0,
+        nonSilentRatio: 0, meanVolumeDb: -90, maxVolumeDb: -90, silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25, activityIntervals: [], reasonCodes: ['audio_silent']
+      })
+      mockGeminiProbeResult.mockRejectedValue(new Error('provider connection reset'))
+
+      await runQueueUntil(() => {
+        expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-probe-error', 'failed', expect.any(String))
+      })
+
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledOnce()
+      expect(mockGeminiFullResult).not.toHaveBeenCalled()
+      expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith('rec-probe-error', 'no_speech')
+      expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-probe-error', 'error')
+      expect(mockQuietProbeCheckpoints.size).toBe(0)
+      const failedQueue = mockUpdateQueueItem.mock.calls.find(call => call[0] === 'queue-rec-probe-error' && call[1] === 'failed')
+      expect(failedQueue?.[2]).toContain('automatic retry disabled')
+    })
+
+    it('retains a quiet stereo channel when its probe has words, and sends its full channel to ASR without VAD intervals', async () => {
+      const recordingId = 'rec-stereo-probe-words'
+      queueOne(recordingId, writeMinute('stereo-probe-words.hda'))
+      mockGetRecordingById.mockReturnValue({
+        id: recordingId, filename: `${recordingId}.hda`, file_path: writeMinute('stereo-source.hda'),
+        duration_seconds: 60, date_recorded: '2026-10-29T11:00:00.000Z', status: 'none'
+      })
+      const layout = {
+        container: 'wav', codec: 'pcm_s16le', channels: 2, sampleRate: 16000,
+        durationSeconds: 60, durationSource: 'decoded-frames', originalSha256: 'b'.repeat(64)
+      }
+      const tracks = [0, 1].map(channelIndex => ({
+        id: `stereo-probe-track-${channelIndex}`, channelIndex, path: `fixture-stereo-track-${channelIndex}.wav`,
+        sampleRate: 16000, frames: 960000, durationSeconds: 60, sourceRole: 'unknown', mappingEvidence: null,
+        timelineOffsetSeconds: 0
+      }))
+      Object.assign(mockConfig.transcription, { recordedAudioChannelMode: 'separate' })
+      mockInspectStoredAudio.mockResolvedValue(layout)
+      mockPrepareStoredAudioChannels.mockResolvedValue({ layout, tracks, transformVersion: 'fixture-stereo-v1', cleanup: vi.fn() })
+      mockAnalyzeAudioPreflight.mockImplementation(async (_path, _duration, sourceChannel) => sourceChannel === 1
+        ? { status: 'no_speech', durationSeconds: 60, silenceSeconds: 59, nonSilentSeconds: 1, nonSilentRatio: 1 / 60,
+            meanVolumeDb: -90, maxVolumeDb: -90, silenceThresholdDb: -45, minimumSilenceSeconds: 0.25,
+            activityIntervals: [], reasonCodes: ['insufficient_sustained_audio_activity'] }
+        : { status: 'speech_present', durationSeconds: 60, silenceSeconds: 5, nonSilentSeconds: 55, nonSilentRatio: 0.917,
+            meanVolumeDb: -24, maxVolumeDb: -3, silenceThresholdDb: -45, minimumSilenceSeconds: 0.25,
+            activityIntervals: [{ start: 0, end: 55, duration: 55 }], reasonCodes: [] })
+      mockGeminiProbeResult.mockResolvedValue({ kind: 'words', text: 'sample-only quiet-channel phrase' })
+      mockGeminiFullResult.mockImplementation(async (options: any) => ({
+        text: String(options.filePath).includes('track-1') ? 'full quiet-channel words retained' : 'active-channel words retained'
+      }))
+
+      await runQueueUntil(() => {
+        expect(mockInsertTranscript).toHaveBeenCalledWith(expect.objectContaining({
+          recording_id: recordingId,
+          full_text: expect.stringContaining('[Channel 2] full quiet-channel words retained')
+        }))
+      })
+
+      const stored = mockInsertTranscript.mock.calls[0][0]
+      expect(stored.full_text).toContain('[Channel 1] active-channel words retained')
+      expect(stored.full_text).not.toContain('sample-only quiet-channel phrase')
+      const callOptions = mockGeminiTranscribeCall.mock.calls.map(call => call[1])
+      expect(callOptions.filter(options => options.probeContext)).toHaveLength(1)
+      expect(callOptions.filter(options => !options.probeContext)).toHaveLength(2)
+      expect(callOptions.find(options => options.filePath.includes('track-1'))?.speechIntervals).toBeUndefined()
+      expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith(recordingId, 'no_speech')
+    })
+
+    it('replays only exact successful probe checkpoints and probes again after the source hash changes', async () => {
+      const recordingId = 'rec-probe-checkpoint-identity'
+      queueBatch(recordingId, writeMinute('probe-checkpoint-identity.hda'), 3)
+      const hashes = ['c'.repeat(64), 'c'.repeat(64), 'd'.repeat(64)]
+      mockInspectStoredAudio.mockImplementation(async () => ({
+        container: 'wav', codec: 'pcm_s16le', channels: 1, sampleRate: 16000,
+        durationSeconds: 60, durationSource: 'decoded-frames', originalSha256: hashes.shift()
+      }))
+      mockAnalyzeAudioPreflight.mockResolvedValue({
+        status: 'no_speech', durationSeconds: 60, silenceSeconds: 60, nonSilentSeconds: 0,
+        nonSilentRatio: 0, meanVolumeDb: -90, maxVolumeDb: -90, silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25, activityIntervals: [], reasonCodes: ['audio_silent']
+      })
+
+      await runBatchUntilCompleted(recordingId, 3)
+
+      // The second job reuses the two successful exact-identity proofs. The
+      // changed source hash gets a new pair of provider probes.
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledTimes(4)
+      const contexts = mockGeminiTranscribeCall.mock.calls.map(call => call[1].probeContext)
+      expect(contexts.map(context => context.sourceSha256)).toEqual(['c'.repeat(64), 'c'.repeat(64), 'd'.repeat(64), 'd'.repeat(64)])
+    })
+
+    it('cleans sampler-owned files if eligibility changes immediately after sampling returns', async () => {
+      queueOne('rec-sample-cancel', writeMinute('sample-cancel.hda'))
+      mockAnalyzeAudioPreflight.mockResolvedValue({
+        status: 'no_speech', durationSeconds: 60, silenceSeconds: 60, nonSilentSeconds: 0,
+        nonSilentRatio: 0, meanVolumeDb: -90, maxVolumeDb: -90, silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25, activityIntervals: [], reasonCodes: ['audio_silent']
+      })
+      let samples: ReturnType<typeof makeQuietSampleFixture> | undefined
+      mockCreateQuietAudioSamples.mockImplementationOnce(async ({ layout }: any) => {
+        samples = makeQuietSampleFixture(layout.channels, layout.originalSha256)
+        mockIsRecordingEligible.mockReturnValue(false)
+        return samples
+      })
+
+      await runQueueUntil(() => {
+        expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-rec-sample-cancel', 'failed', expect.any(String))
+      })
+
+      expect(samples?.cleanup).toHaveBeenCalledOnce()
+      expect(mockGeminiTranscribeCall).not.toHaveBeenCalled()
+      expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith('rec-sample-cancel', 'no_speech')
     })
 
     it('sends a recording whose profile found speech on to the ffmpeg check and the transcriber', async () => {
@@ -1261,6 +1710,136 @@ describe('Transcription Service', () => {
         stopTranscriptionProcessor()
       }
     }
+
+    it('finishes a queued recording on CPU after Gemini is refused and the GPU engines are unavailable', { timeout: 20000 }, async () => {
+      queueLocal('rec-preferred-fallback')
+      Object.assign(mockConfig.transcription, {
+        provider: 'gemini',
+        engineFallbackEnabled: true,
+        engineChain: ['configured', 'remote:moondream/parakeet-ultra', 'local:nvidia/parakeet-tdt-0.6b-v3', 'local:cpu'],
+      })
+      mockGeminiResult.mockReturnValue(new Error('402 prepayment credits are depleted'))
+      const { resetEngineWait } = await import('../transcription')
+      try {
+        await runUntilStored()
+        expect(mockRecordTranscriptionAttempt.mock.calls.map(call => [call[2].engine, call[2].outcome])).toEqual([
+          ['configured:gemini', 'failed'],
+          ['remote:moondream/parakeet-ultra', 'skipped-unavailable'],
+          ['local:nvidia/parakeet-tdt-0.6b-v3', 'skipped-unavailable'],
+          ['local:cpu', 'succeeded'],
+        ])
+        expect(mockExecFile).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({
+          env: expect.objectContaining({ ASR_DEVICE: 'cpu', HF_HUB_OFFLINE: '1' }),
+        }))
+      } finally { resetEngineWait() }
+    })
+
+    it.each([
+      { name: 'managed summary inheritance', brain: 'model-host-generate', choose: 'summary',
+        response: '{"actions":[{"type":"status_report","confidence":0.8,"suggestedTitle":"Estado del proyecto","reason":"Enviar el estado antes del viernes"}]}',
+        expected: 1 },
+      { name: 'decisions-only with high confidence and explicit owner and date', brain: 'ollama', choose: 'suggestions',
+        settings: { extract: 'decisions', minConfidence: 'high', owner: 'explicit', dueDates: 'explicit' },
+        response: JSON.stringify([
+          { type: 'status_report', confidence: 1, suggestedTitle: 'Report', reason: 'Status' },
+          { type: 'decision_log', confidence: 0.7, suggestedTitle: 'Uncertain', reason: 'Unconfirmed' },
+          { type: 'decision_log', confidence: 0.9, suggestedTitle: 'Enviar estado', reason: 'Estado',
+            owner: 'el equipo', ownerQuote: 'el equipo debe enviar el estado antes del viernes',
+            dueDate: 'viernes', dueDateQuote: 'el equipo debe enviar el estado antes del viernes' },
+        ]), expected: 1 },
+      { name: 'managed default with valid empty object', brain: 'model-host-generate', choose: 'default',
+        response: '{"actions":[]}', expected: 0 },
+      { name: 'explicit local route with valid empty array', brain: 'ollama', choose: 'suggestions', response: '[]', expected: 0 },
+      { name: 'explicit local route with malformed output', brain: 'ollama', choose: 'suggestions', response: '{"error":"unavailable"}' },
+      { name: 'explicit local route with invalid item', brain: 'ollama', choose: 'suggestions', response: '[{"confidence":1}]' },
+      { name: 'explicit local route with no response', brain: 'ollama', choose: 'suggestions', response: null },
+      { name: 'disabled explicit local route', brain: 'ollama', choose: 'suggestions', response: null, enabled: false }
+    ])('records local actionable result on $name without calling the cloud route',
+      { timeout: 20000 }, async ({ brain, choose, response, expected, enabled = true, settings }) => {
+      queueLocal('rec-action-local')
+      Object.assign(mockConfig, { processingTasks: settings ? { actions: settings } : undefined })
+      Object.assign(mockConfig, {
+        chat: { geminiModel: 'gemini-2.0-flash', ollamaModel: 'local-action-fixture' },
+        brains: { taskRouting: choose === 'default' ? {} : { [choose]: brain },
+          ...(choose === 'default' ? { defaultBrain: brain } : {}),
+          enabled: { [brain]: enabled }, modelHostGeneration: { modelVersion: 'validated-generation-version' } }
+      })
+      mockExecFile.mockImplementation(() => makeFakeChildProcess(JSON.stringify({
+        text: 'Hoy revisamos cambios, el equipo debe enviar el estado antes del viernes. '.repeat(10),
+        language: 'es',
+        duration_seconds: 60
+      })))
+      actionBrain.active = true
+      actionBrain.get.mockImplementation((id: string) => id === brain
+        ? { chat: actionBrain.chat }
+        : { generate: actionBrain.generateCloud })
+      actionBrain.chat.mockResolvedValue(response)
+      actionBrain.summary.mockResolvedValue(null)
+      const database = await import('../database')
+
+      try {
+        await runUntilStored()
+        expect(actionBrain.get).toHaveBeenCalledWith(brain)
+        expect(actionBrain.get).not.toHaveBeenCalledWith('gemini-api')
+        expect(actionBrain.generateCloud).not.toHaveBeenCalled()
+        expect(actionBrain.chat).toHaveBeenCalledTimes(enabled ? 1 : 0)
+        const inserts = vi.mocked(database.run).mock.calls.filter(([sql]) => sql.includes('INSERT OR IGNORE INTO actionables'))
+        expect(inserts).toHaveLength(expected ?? 0)
+        if (settings) expect(inserts[0][1]).toEqual(expect.arrayContaining([
+          'decision_log', 'Enviar estado', expect.stringContaining('Owner for review: el equipo'),
+          expect.stringContaining('Due date for review: viernes'),
+        ]))
+
+        expect(database.createProcessingRun).toHaveBeenCalledWith(expect.objectContaining({
+          stage: 'actionable-detection', provider: brain,
+          ...(brain === 'model-host-generate' ? { execution: 'provider-managed', version: 'validated-generation-version' }
+            : { execution: 'local', model: 'local-action-fixture' })
+        }))
+        if (expected !== undefined) {
+          expect(database.completeProcessingRun).toHaveBeenCalledWith('run-actionable-detection',
+            expect.objectContaining({ outputRefs: { detected: expected, persisted: expected } }))
+          expect(database.failProcessingRun).not.toHaveBeenCalledWith('run-actionable-detection',
+            expect.anything(), expect.anything(), expect.anything())
+        } else {
+          expect(database.failProcessingRun).toHaveBeenCalledWith('run-actionable-detection',
+            expect.stringMatching(/invalid JSON array|engine returned no response|engine is unavailable/), false, expect.anything())
+          expect(database.completeProcessingRun).not.toHaveBeenCalledWith('run-actionable-detection', expect.anything())
+        }
+      } finally {
+        actionBrain.active = false
+        Object.assign(mockConfig, { processingTasks: undefined })
+      }
+    })
+
+    it('attributes the summary and its derived stages to the managed host after local ASR', { timeout: 20000 }, async () => {
+      queueLocal('rec-managed-summary')
+      Object.assign(mockConfig, {
+        brains: {
+          taskRouting: { summary: 'model-host-generate' },
+          enabled: { 'model-host-generate': true },
+          modelHostGeneration: { modelVersion: 'managed-summary-fixture' }
+        }
+      })
+      actionBrain.active = true
+      actionBrain.get.mockReturnValue({ chat: actionBrain.chat })
+      actionBrain.chat.mockResolvedValue('[]')
+      const answer = JSON.stringify({ summary: 'Se discutió la reunión.', language: 'es' })
+      actionBrain.summary.mockImplementation(async (_task, _messages, _opts, { accept }) =>
+        accept(answer) ? { brainId: 'model-host-generate', answer } : null
+      )
+      const database = await import('../database')
+      try {
+        await runUntilStored()
+        const provenance = { provider: 'model-host-generate', model: 'managed-summary-fixture', execution: 'provider-managed' }
+        for (const stage of ['summary', 'title', 'meeting-resolution']) {
+          expect(database.createProcessingRun).toHaveBeenCalledWith(expect.objectContaining({ stage, ...provenance }))
+        }
+        expect(database.completeProcessingRun).toHaveBeenCalledWith('run-summary', expect.objectContaining(provenance))
+        expect(mockGenerateContent).not.toHaveBeenCalled()
+      } finally {
+        actionBrain.active = false
+      }
+    })
 
     it('stores a broken transcript without asking the model for a summary, and rates it from trust', { timeout: 20000 }, async () => {
       queueLocal('rec-untrusted')
@@ -1836,6 +2415,223 @@ describe('Transcription Service', () => {
     })
   })
 
+  describe('empty ASR output is inconclusive, not acoustic silence', () => {
+    const localAsrPath = 'G:\\Code\\claude-plugins\\plugins\\mcp-asr'
+
+    function configureLocalQueue(recordingId: string): void {
+      mockConfig = {
+        transcription: {
+          provider: 'local-asr',
+          geminiApiKey: 'test-api-key',
+          geminiModel: 'gemini-2.0-flash',
+          language: 'es',
+          autoTranscribe: false,
+          localAsrPath,
+          localAsrVocabularyFile: 'vocabulary.json',
+          localAsrDiarize: true,
+          localAsrNumBeams: 5
+        }
+      } as typeof mockConfig
+      const queueItem = {
+        id: `queue-${recordingId}`,
+        recording_id: recordingId,
+        filename: `${recordingId}.wav`,
+        status: 'pending',
+        attempts: 0
+      }
+      mockGetQueueItems.mockImplementation((status?: string) => {
+        const terminal = mockUpdateQueueItem.mock.calls.some(call =>
+          call[0] === queueItem.id && ['failed', 'completed', 'cancelled'].includes(String(call[1])))
+        return status === 'pending' && !terminal ? [queueItem] : []
+      })
+      mockGetRecordingById.mockReturnValue({
+        id: recordingId,
+        filename: queueItem.filename,
+        file_path: `G:\\Recordings\\${recordingId}.wav`,
+        duration_seconds: 60,
+        date_recorded: '2026-10-29T11:00:00.000Z',
+        status: 'complete',
+        transcription_status: 'pending'
+      })
+    }
+
+    async function waitForQueueFailure(recordingId: string): Promise<void> {
+      const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
+      startTranscriptionProcessor()
+      try {
+        await vi.waitFor(() => {
+          expect(mockUpdateQueueItem.mock.calls.some(call => call[0] === `queue-${recordingId}` && call[1] === 'failed')).toBe(true)
+        }, { timeout: 15000, interval: 25 })
+      } finally {
+        stopTranscriptionProcessor()
+      }
+    }
+
+    function expectInconclusiveFinalStatus(recordingId: string): void {
+      // The queue-level orchestration must persist the terminal status as an
+      // error; only the independent local audio gates may write no_speech.
+      expect(mockUpdateRecordingStatus).toHaveBeenCalledWith(recordingId, 'error')
+      expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith(recordingId, 'no_speech')
+      expect(mockInsertTranscript).not.toHaveBeenCalled()
+    }
+
+    function audioReport(active: boolean): any {
+      return {
+        status: active ? 'speech_present' : 'no_speech',
+        durationSeconds: 60,
+        silenceSeconds: active ? 0 : 60,
+        nonSilentSeconds: active ? 55 : 0,
+        nonSilentRatio: active ? 0.917 : 0,
+        meanVolumeDb: active ? -24 : -90,
+        maxVolumeDb: active ? -3 : -90,
+        silenceThresholdDb: -45,
+        minimumSilenceSeconds: 0.25,
+        activityIntervals: active ? [{ start: 0, end: 55, duration: 55 }] : [],
+        reasonCodes: active ? [] : ['audio_silent']
+      }
+    }
+
+    async function configureStereo(activeChannels: [boolean, boolean]): Promise<void> {
+      Object.assign(mockConfig.transcription, { recordedAudioChannelMode: 'separate' })
+      const layout = {
+        container: 'wav', codec: 'pcm_s16le', channels: 2, sampleRate: 16000,
+        durationSeconds: 60, durationSource: 'decoded-frames', originalSha256: 'b'.repeat(64)
+      }
+      const tracks = [0, 1].map(channelIndex => ({
+        id: `stereo-track-${channelIndex}`,
+        channelIndex,
+        path: `G:\\Temp\\stereo-track-${channelIndex}.wav`,
+        sampleRate: 16000,
+        frames: 960000,
+        durationSeconds: 60,
+        sourceRole: 'unknown',
+        mappingEvidence: null,
+        timelineOffsetSeconds: 0
+      }))
+      mockInspectStoredAudio.mockResolvedValueOnce(layout as any)
+      mockPrepareStoredAudioChannels.mockResolvedValueOnce({
+        layout,
+        tracks,
+        transformVersion: 'test-stereo-v1',
+        cleanup: vi.fn().mockResolvedValue(undefined)
+      } as any)
+      mockAnalyzeAudioPreflight.mockImplementation(async (_path, _duration, sourceChannel) =>
+        audioReport(activeChannels[sourceChannel === 1 ? 1 : 0]))
+    }
+
+    it('treats a mono ASR-empty result as an engine failure and tries the configured fallback', { timeout: 20000 }, async () => {
+      configureLocalQueue('rec-mono-empty')
+      Object.assign(mockConfig.transcription, {
+        engineFallbackEnabled: true,
+        engineChain: ['configured', 'gemini'],
+        engineRetries: { transient: 0, quota: 0, unknown: 0 }
+      })
+      mockExecFile.mockImplementation(() => makeFakeChildProcess(JSON.stringify({ text: '', language: 'es' })))
+
+      await waitForQueueFailure('rec-mono-empty')
+
+      expect(mockExecFile).toHaveBeenCalledOnce()
+      expect(mockGeminiTranscribeCall).toHaveBeenCalledOnce()
+      expectInconclusiveFinalStatus('rec-mono-empty')
+      expect(mockUpdateQueueItem.mock.calls.some(call => call[0] === 'queue-rec-mono-empty' && call[1] === 'failed')).toBe(true)
+    })
+
+    it('does not downgrade a local provider failure to no_speech', { timeout: 20000 }, async () => {
+      configureLocalQueue('rec-provider-failure')
+      mockExecFile.mockImplementation(() => makeFakeChildProcess(JSON.stringify({ error: true, message: 'provider timeout' })))
+
+      await waitForQueueFailure('rec-provider-failure')
+
+      expectInconclusiveFinalStatus('rec-provider-failure')
+      expect(mockUpdateQueueItem.mock.calls.some(call => call[0] === 'queue-rec-provider-failure' && call[1] === 'failed')).toBe(true)
+    })
+
+    it('leaves a one-active-channel empty ASR result in error when the other channel is independently silent', { timeout: 20000 }, async () => {
+      configureLocalQueue('rec-stereo-empty')
+      await configureStereo([true, false])
+      mockExecFile.mockImplementation((_command: string, args: string[]) => {
+        const path = String(args[3])
+        return makeFakeChildProcess(JSON.stringify(path.includes('fixture-probe-')
+          ? { text: '', segments: [], language: 'es' }
+          : { text: '', language: 'es' }))
+      })
+
+      await waitForQueueFailure('rec-stereo-empty')
+
+      expect(mockExecFile).toHaveBeenCalledTimes(3)
+      expect(String(mockExecFile.mock.calls[0][1][3])).toContain('fixture-probe-1-0.wav')
+      expect(String(mockExecFile.mock.calls[1][1][3])).toContain('fixture-probe-1-1.wav')
+      expect(String(mockExecFile.mock.calls[2][1][3])).toContain('stereo-track-0.wav')
+      expectInconclusiveFinalStatus('rec-stereo-empty')
+    })
+
+    it.each([false, true])('records actual timeline provenance and partial failure (failed=%s)', { timeout: 20000 }, async (failed) => {
+      const id = `rec-timeline-provenance-${failed}`
+      configureLocalQueue(id)
+      mockExecFile.mockImplementation(() => makeFakeChildProcess(JSON.stringify({
+        segments: [{ speaker: 'Speaker 1', start: 0, end: 10, text: 'Revisamos el plan de trabajo y confirmamos los siguientes pasos.' }],
+        language: 'es'
+      })))
+      const timeline = await import('../timeline-analysis')
+      const scorer = vi.spyOn(timeline, 'analyzeTimeline').mockResolvedValue({
+        sentimentSegments: [], eventMarkers: [],
+        ...(failed ? { analysisError: { kind: 'quota' as const, message: 'depleted credits' } } : {
+          sentimentProvider: { provider: 'codex' as const, model: null, execution: 'cloud' as const }
+        })
+      })
+      const database = await import('../database')
+      const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
+      startTranscriptionProcessor()
+      try {
+        await vi.waitFor(() => {
+          expect(vi.mocked(database.completeProcessingRun)).toHaveBeenCalledWith('run-timeline-analysis',
+            expect.objectContaining({ status: failed ? 'degraded' : 'completed' }))
+        }, { timeout: 15000, interval: 25 })
+      } finally {
+        stopTranscriptionProcessor()
+        scorer.mockRestore()
+      }
+      if (failed) {
+        expect(vi.mocked(database.completeProcessingRun)).toHaveBeenCalledWith('run-timeline-analysis',
+          expect.objectContaining({ qualityStatus: 'sentiment-unavailable', quality: { sentimentErrorKind: 'quota', markersAvailable: true } }))
+      } else {
+        expect(vi.mocked(database.run)).toHaveBeenCalledWith(
+          'UPDATE processing_runs SET provider = ?, tool = ?, model = ?, execution = ? WHERE id = ?',
+          ['codex', 'sentiment+local-markers', null, 'cloud', 'run-timeline-analysis'])
+      }
+    })
+
+    it('persists text from the other source channel when one active channel returns empty ASR', { timeout: 20000 }, async () => {
+      configureLocalQueue('rec-stereo-partial')
+      await configureStereo([true, true])
+      mockExecFile.mockImplementation((_command: string, args: string[]) => {
+        const path = String(args[3])
+        return makeFakeChildProcess(JSON.stringify(path.includes('stereo-track-0.wav')
+          ? { text: '', language: 'es' }
+          : {
+              segments: [{ speaker: 'Speaker 1', start: 8, end: 13, text: 'La segunda fuente confirma la reunión.' }],
+              language: 'es'
+            }))
+      })
+      const { startTranscriptionProcessor, stopTranscriptionProcessor } = await import('../transcription')
+      startTranscriptionProcessor()
+      try {
+        await vi.waitFor(() => {
+          expect(mockInsertTranscript).toHaveBeenCalledWith(expect.objectContaining({
+            recording_id: 'rec-stereo-partial',
+            full_text: expect.stringContaining('[Channel 2] La segunda fuente confirma la reunión.')
+          }))
+          expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-stereo-partial', 'complete')
+        }, { timeout: 15000, interval: 25 })
+      } finally {
+        stopTranscriptionProcessor()
+      }
+
+      expect(mockExecFile).toHaveBeenCalledTimes(2)
+      expect(mockUpdateRecordingStatus).not.toHaveBeenCalledWith('rec-stereo-partial', 'no_speech')
+    })
+  })
+
   describe('vibevoice provider', () => {
     it('transcribes via the vibevoice backend and stores speaker-labelled segments', { timeout: 20000 }, async () => {
       mockConfig = {
@@ -2204,21 +3000,26 @@ vi.mock('../stage-checkpoints', () => ({
   saveStageCheckpoint: () => {},
   audioFingerprint: async () => 'fixture-audio-hash',
   stageFingerprint: (...inputs: unknown[]) => JSON.stringify(inputs),
-  checkpointStage: async (_id: string, _stage: string, _hash: string, action: () => Promise<unknown>) => action()
+  checkpointStage: async (id: string, stage: string, hash: string, action: () => Promise<unknown>) => {
+    if (stage !== 'quiet-audio-probe') return action()
+    const key = `${id}:${stage}:${hash}`
+    if (mockQuietProbeCheckpoints.has(key)) return mockQuietProbeCheckpoints.get(key)
+    const result = await action()
+    mockQuietProbeCheckpoints.set(key, result)
+    return result
+  }
 }))
 
 vi.mock('../provider-checkpoints', () => ({
   providerCheckpoints: () => ({ execute: async (_key: string, request: () => Promise<unknown>) => request() })
 }))
 
-it('warns once per session and leaves the queue paused when Gemini has no key', async () => {
+it('does not pause an empty queue because Gemini has no key', async () => {
   mockConfig.transcription.provider = 'gemini'
   mockConfig.transcription.geminiApiKey = ''
   // Its own empty queue: run alone, it used to read whatever an earlier test left.
   mockGetQueueItems.mockReturnValue([])
-  // Hermetic: a fresh module, so the once-per-session flag is not already
-  // spent by an earlier test, and no Gemini key from the machine's credential
-  // store (a developer's brains.json) can make the key look configured.
+  // A developer's brains.json cannot make the key look configured.
   vi.resetModules()
   vi.doMock('../brains/brain-credential-store', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../brains/brain-credential-store')>()),
@@ -2229,9 +3030,9 @@ it('warns once per session and leaves the queue paused when Gemini has no key', 
   const { processQueueManually, getQueueState } = await import('../transcription')
   await processQueueManually()
   await processQueueManually()
-  expect(warn.mock.calls.filter(c => String(c[0]).includes('no Gemini key'))).toHaveLength(1)
+  expect(warn.mock.calls.filter(c => String(c[0]).includes('no Gemini key'))).toHaveLength(0)
   expect(error.mock.calls.filter(c => String(c[0]).includes('key not configured'))).toHaveLength(0)
-  expect(getQueueState().pauseReason).toBe('no_gemini_key')
+  expect(getQueueState().pauseReason).toBeNull()
   expect(mockUpdateQueueItem.mock.calls.some((call: any[]) => call[1] === 'failed')).toBe(false)
   warn.mockRestore(); error.mockRestore()
   vi.doUnmock('../brains/brain-credential-store')

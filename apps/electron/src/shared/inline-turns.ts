@@ -16,6 +16,18 @@
 
 import type { TimingSegment } from './transcript-timing'
 
+/** Where a stored line came from and who it was attributed to; turns split from it keep the origin. */
+export interface InlineTurnOrigin {
+  sourceChannel?: number
+  channelRole?: string
+  channelProvenance?: string
+  speakerAttribution?: string
+  speakerAssignment?: string
+  speakerConfidence?: number
+}
+
+type InlineTurn = TimingSegment & InlineTurnOrigin
+
 /** `[MM:SS] Speaker N:` (or `[HH:MM:SS] …`) turn marker, matched anywhere. */
 const INLINE_TURN_RE = /\[(\d{1,3}):(\d{2})(?::(\d{2}))?\]\s*(Speaker\s*\d+)\s*:/g
 
@@ -39,7 +51,7 @@ export function hasInlineTurns(text: string | null | undefined): boolean {
  * (each turn ends where the next begins; the last inherits the original end) so
  * active-turn highlighting keeps working.
  */
-export function splitOnInlineTurns<T extends TimingSegment>(segment: T): Array<T | TimingSegment> {
+export function splitOnInlineTurns<T extends TimingSegment & InlineTurnOrigin>(segment: T): Array<T | InlineTurn> {
   const text = segment.text ?? ''
   INLINE_TURN_RE.lastIndex = 0
   const markers: Array<{ markerStart: number; contentStart: number; tsSec: number; speaker: string }> = []
@@ -59,20 +71,27 @@ export function splitOnInlineTurns<T extends TimingSegment>(segment: T): Array<T
 
   const base = segment.start || 0
   const toAbsolute = (tsSec: number) => (tsSec < base ? base + tsSec : tsSec)
-  const out: TimingSegment[] = []
+  const out: InlineTurn[] = []
   // Each turn shows or hides with the stored segment it came from. Per-line
   // review data (original times, the reviewed mark) belongs to the stored
   // segment, not to its turns, so it is not copied (Kiro review of #195).
-  const marks: Partial<TimingSegment> = {
+  const marks: Partial<InlineTurn> = {
     ...(segment.timingHidden ? { timingHidden: true } : {}),
     ...(segment.sectionRunId ? { sectionRunId: segment.sectionRunId } : {}),
-    ...(segment.sectionReplacedBy ? { sectionReplacedBy: segment.sectionReplacedBy } : {})
+    ...(segment.sectionReplacedBy ? { sectionReplacedBy: segment.sectionReplacedBy } : {}),
+    // Physical origin belongs to the whole chunk. Its speaker identity does not:
+    // inline markers can name several different people within that same channel.
+    ...(segment.sourceChannel !== undefined ? { sourceChannel: segment.sourceChannel } : {}),
+    ...(segment.channelRole !== undefined ? { channelRole: segment.channelRole } : {}),
+    ...(segment.channelProvenance !== undefined ? { channelProvenance: segment.channelProvenance } : {})
   }
 
   // Text before the first marker keeps the original segment's speaker/start.
   const preamble = text.slice(0, markers[0].markerStart).replace(/\s+/g, ' ').trim()
   if (preamble) {
-    out.push({ ...marks, speaker: segment.speaker, start: base, text: preamble })
+    out.push({ ...marks, speaker: segment.speaker, start: base, text: preamble,
+      speakerAttribution: segment.speakerAttribution, speakerAssignment: segment.speakerAssignment,
+      speakerConfidence: segment.speakerConfidence })
   }
 
   for (let i = 0; i < markers.length; i++) {

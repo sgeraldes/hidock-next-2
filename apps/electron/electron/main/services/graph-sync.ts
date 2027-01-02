@@ -7,9 +7,8 @@
  *  - entity:contact-changed (rename/merge): direct, LLM-free node surgery —
  *    rename a person node's label/norm_key, or fold one person node into another
  *    and repoint its edges.
- *  - entity:transcript-ready: debounced (60s) auto-ingest of only the new
- *    transcripts (ingestFromDbTranscripts already skips ingested ones), and only
- *    when an AI provider is configured (it throws otherwise — swallowed + logged).
+ *  - entity:transcript-ready: debounced (60s) auto-ingest of pending transcripts
+ *    on the legacy route. Explicit Model Host extraction is manually started.
  *
  * Every handler is guarded so a graph failure never breaks the pipeline.
  */
@@ -18,6 +17,7 @@ import { mergeNodes, type KnowledgeGraphStore } from '@hidock/knowledge-graph'
 import { getEventBus, type ContactChangedEvent, type TranscriptReadyEvent } from './event-bus'
 import { getKnowledgeGraphStore, ingestFromDbTranscripts } from './knowledge-graph-service'
 import { normalizeName } from './entity-normalize'
+import { getConfig } from './config'
 
 interface GraphNodeRow {
   id: string
@@ -98,6 +98,9 @@ function scheduleIngest(): void {
   if (ingestTimer) clearTimeout(ingestTimer)
   ingestTimer = setTimeout(() => {
     ingestTimer = null
+    // Recheck after the debounce so an already queued legacy sweep cannot
+    // ingest the backlog when the owner has switched to the manual route.
+    if (getConfig().brains?.taskRouting?.graphExtract !== undefined) return
     ingestFromDbTranscripts()
       .then((r) => {
         if (r.ingested > 0) {

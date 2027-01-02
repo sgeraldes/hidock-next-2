@@ -44,6 +44,7 @@ export type BrainTask =
   | 'embed' // vector embeddings
   | 'suggestions' // titles / smart questions / actionable detection
   | 'summary' // a transcript's summary, title and meeting choice (transcription.ts)
+  | 'graphExtract' // knowledge graph extraction; explicit Model Host or legacy Gemini
 
 export interface BrainMessage {
   role: 'system' | 'user' | 'assistant'
@@ -54,6 +55,8 @@ export interface BrainMessage {
 export type BrainEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export interface GenerateOptions {
+  /** Named profile captured from the saved Processing route for this task. */
+  generationSelection?: import('../../../../src/shared/generation-profiles').GenerationSelection
   /** Observes a context handed to a provider after the caller's eligibility gate. */
   onDispatch?: () => void
   systemPrompt?: string
@@ -68,6 +71,8 @@ export interface GenerateOptions {
   effort?: BrainEffort
   /** Ask for JSON output where the brain supports it (Gemini responseMimeType). */
   json?: boolean
+  /** Exact response schema for providers with native structured output. */
+  responseSchema?: Record<string, unknown>
   /**
    * Disable the model's "thinking" budget where supported. Preserves the
    * `thinkingConfig: { thinkingBudget: 0 }` hardening the app already applies to

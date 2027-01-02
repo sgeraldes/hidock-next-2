@@ -18,15 +18,18 @@ function engineName(engine: string): string {
  * skipped (16-oct-2026). Shown under a failed recording so the owner sees what
  * was tried before the error, without opening the logs.
  */
-export function TranscriptionAttempts({ recordingId, refreshKey }: { recordingId: string; refreshKey?: unknown }) {
+export function TranscriptionAttempts({ recordingId, refreshKey, showEmpty = false }: { recordingId: string; refreshKey?: unknown; showEmpty?: boolean }) {
   const [attempts, setAttempts] = useState<TranscriptionAttemptView[]>([])
+  const [unavailable, setUnavailable] = useState(false)
   useEffect(() => {
     let live = true
+    setAttempts([]); setUnavailable(false)
     const api = window.electronAPI?.recordings
-    api?.getTranscriptionAttempts?.(recordingId).then((rows) => { if (live) setAttempts(rows ?? []) }, () => { if (live) setAttempts([]) })
+    api?.getTranscriptionAttempts?.(recordingId).then((rows) => { if (live) setAttempts(rows ?? []) }, () => { if (live) setUnavailable(true) })
     return () => { live = false }
   }, [recordingId, refreshKey])
-  if (!attempts.length) return null
+  if (unavailable) return showEmpty ? <p className="text-xs text-muted-foreground">Attempt history unavailable.</p> : null
+  if (!attempts.length) return showEmpty ? <p className="text-xs text-muted-foreground">No attempt history available.</p> : null
   return (
     <details className="text-xs" data-testid="transcription-attempts">
       <summary className="cursor-pointer text-muted-foreground">

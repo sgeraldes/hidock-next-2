@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtemp, readdir, rm } from 'fs/promises'
+import { mkdtemp, readdir, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { Readable } from 'stream'
 import { WorkerJobs } from '../src/jobs.mjs'
 import { HostState, READY } from '../src/state.mjs'
@@ -26,6 +26,90 @@ async function fixture(execute) {
 }
 
 describe('durable worker protocol', () => {
+  it('binds sensitivity to a neural detector and its job identity', async () => {
+    const { jobs, request } = await fixture(async () => ({ ok: true }))
+    const input = { ...request, stage: 'vad', model: 'silero-6.2-stereo', sensitivity: 'adaptive' }
+    await expect(jobs.create({ ...input, sensitivity: 'invalid' }, 'owner')).rejects.toMatchObject({ status: 400 })
+    await expect(jobs.create({ ...input, model: 'energy-vad-stereo-v2' }, 'owner')).rejects.toMatchObject({ status: 400 })
+    expect((await jobs.create(input, 'owner')).sensitivity).toBe('adaptive')
+    await expect(jobs.create({ ...input, sensitivity: 'low' }, 'owner')).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('hands off one verified source only within the same paired pipeline and erases it after use', async () => {
+    const { jobs, directory, audio, request, state } = await fixture(async () => ({ ok: true }))
+    const input = { ...request, pipelineId: randomUUID(), recordingId: 'source-a', stage: 'vad', model: 'source-preflight-v1' }
+    const first = await jobs.create(input, 'owner')
+    expect(await jobs.create({ ...input, pipelineId: randomUUID() }, 'owner'))
+      .toMatchObject({ id: first.id, pipelineMismatch: true })
+    expect(await jobs.create(input, 'owner')).not.toHaveProperty('pipelineMismatch')
+    const idle = async () => {
+      for (let i = 0; i < 100 && state.activeJob; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      expect(state.activeJob).toBeNull()
+    }
+    await jobs.upload(first.id, 'owner', Readable.from(audio))
+    await idle()
+    expect(await readdir(directory)).toContain(first.id + '.handoff')
+    const next = { ...input, stage: 'transcription', model: 'model', idempotencyKey: randomUUID() }
+    const other = await jobs.create({ ...next, pipelineId: randomUUID(), idempotencyKey: randomUUID() }, 'owner')
+    await expect(jobs.reuse(other.id, 'owner', first.id)).rejects.toMatchObject({ status: 409 })
+    const last = await jobs.create(next, 'owner')
+    await expect(jobs.reuse(last.id, 'stranger', first.id)).rejects.toMatchObject({ status: 404 })
+    await jobs.reuse(last.id, 'owner', first.id)
+    await idle()
+    expect(jobs.get(last.id, 'owner')).toMatchObject({ status: 'completed', receivedBytes: audio.length })
+    expect((await readdir(directory)).every(name => name.endsWith('.json'))).toBe(true)
+  })
+
+  it('recovers only a verified interrupted job by owner and observed revision, then erases it', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'next-recover-input-'))
+    owned.push(() => rm(directory, { recursive: true, force: true }))
+    const now = 1000
+    const audio = Buffer.from('synthetic verified upload')
+    const id = randomUUID()
+    const file = join(directory, `${id}.audio`)
+    const job = { id, owner: hash('owner'), bytes: audio.length, receivedBytes: audio.length, audioHash: hash(audio),
+      stage: 'vad', model: 'energy-vad-stereo-v2', status: 'running', revision: 9, updatedAt: now,
+      recoveryExpiresAt: now + 10000, recoveryModelIdentity: 'fixture-runtime-v2' }
+    await writeFile(file, audio)
+    await writeFile(join(directory, `${id}.json`), JSON.stringify(job))
+    let calls = 0
+    const jobs = new WorkerJobs({ directory, state: new HostState({ initial: READY }), options: () => ({}),
+      now: () => now, retainInterrupted: () => true, recoveryIdentity: () => job.recoveryModelIdentity,
+      execute: async path => { calls++; expect(path).toBe(file); return { device: 'cpu' } } })
+    await jobs.initialize()
+    owned.push(() => jobs.close())
+    const interrupted = jobs.view(jobs.get(id, 'owner'))
+    expect(interrupted).toMatchObject({ status: 'interrupted', revision: 10, recoveryExpiresAt: 11000 })
+    expect(calls).toBe(0)
+    await expect(jobs.recover(id, 'other', 10)).rejects.toThrow('No such job')
+    await expect(jobs.recover(id, 'owner', 9)).rejects.toThrow('current job revision')
+    await expect(jobs.recover(id, 'owner', 10)).resolves.toMatchObject({ id, status: 'running' })
+    await expect.poll(() => jobs.get(id, 'owner').status).toBe('completed')
+    expect(calls).toBe(1)
+    expect(await readdir(directory)).not.toContain(`${id}.audio`)
+  })
+
+  it.each(['erase-default', 'expired', 'changed-runtime', 'incomplete'])(
+    'erases non-recoverable interrupted audio: %s', async reason => {
+      const directory = await mkdtemp(join(tmpdir(), 'next-erase-input-'))
+      owned.push(() => rm(directory, { recursive: true, force: true }))
+      const id = randomUUID()
+      const job = { id, owner: hash('owner'), bytes: 4, receivedBytes: reason === 'incomplete' ? 1 : 4,
+        status: 'running', revision: 1, updatedAt: 1000, recoveryModelIdentity: 'installed-v1',
+        recoveryExpiresAt: reason === 'expired' ? 1000 : 2000 }
+      await writeFile(join(directory, `${id}.audio`), Buffer.alloc(4))
+      await writeFile(join(directory, `${id}.json`), JSON.stringify(job))
+      const jobs = new WorkerJobs({ directory, state: new HostState({ initial: READY }), options: () => ({}),
+        now: () => 1000, retainInterrupted: () => reason !== 'erase-default',
+        recoveryIdentity: () => reason === 'changed-runtime' ? 'installed-v2' : 'installed-v1',
+        execute: () => { throw new Error('must not execute') } })
+      await jobs.initialize()
+      owned.push(() => jobs.close())
+      expect(jobs.view(jobs.get(id, 'owner'))).toMatchObject({ status: 'interrupted', recoveryExpiresAt: null })
+      expect(await readdir(directory)).not.toContain(`${id}.audio`)
+    })
+
+
   it('dispatches the persisted ASR model, language and stage after a verified upload', async () => {
     let dispatched
     const f = await fixture(async (_path, options) => {

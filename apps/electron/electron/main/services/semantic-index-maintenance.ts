@@ -6,6 +6,7 @@ import { isRecoveryMode } from '../recovery-mode'
 import { isRecordingEligible } from './recording-eligibility'
 import { getVectorStore } from './vector-store'
 import { readRemoteEmbeddingSpace } from './brains/model-host-embed-brain'
+import { searchEmbeddingExecution } from './search-embedding-policy'
 
 type State =
   'idle' | 'running' | 'pausing' | 'paused' | 'cancelling' | 'cancelled' | 'completed' | 'failed' | 'interrupted'
@@ -44,6 +45,7 @@ interface Run {
 /** Explicit maintenance only. Construction and startup never submit work. */
 export class SemanticIndexMaintenance {
   private owner: Promise<void> | null = null
+  private cancellation: AbortController | null = null
   private ready: boolean | null = null
   private schema(): void {
     getDatabase().run(`CREATE TABLE IF NOT EXISTS semantic_index_runs (
@@ -63,6 +65,7 @@ export class SemanticIndexMaintenance {
     )
   }
   private selected(): { provider: string; space: string; host: string } {
+    if (searchEmbeddingExecution() === 'local') throw new Error('Search and index is set to This computer only')
     const config = getConfig()
     const space = config.brains.modelHostEmbedding?.spaceId
     if (
@@ -177,21 +180,27 @@ export class SemanticIndexMaintenance {
       if (['completed', 'cancelled'].includes(run.state)) return this.status()
       run.state = this.owner ? 'cancelling' : 'cancelled'
       this.save(run)
+      this.cancellation?.abort()
     }
     return this.status()
   }
+  isRunning(): boolean { return this.owner !== null }
+
   async waitForIdle(): Promise<void> {
     await this.owner
   }
   private launch(run: Run): void {
     this.ready = null
+    const cancellation = new AbortController()
+    this.cancellation = cancellation
     this.owner = Promise.resolve()
-      .then(() => this.execute(run))
+      .then(() => this.execute(run, cancellation.signal))
       .finally(() => {
         this.owner = null
+        this.cancellation = null
       })
   }
-  private async execute(run: Run): Promise<void> {
+  private async execute(run: Run, signal: AbortSignal): Promise<void> {
     const initialBatches = run.batches,
       initialRecordings = run.recordings
     const state = (): State => queryOne<Run>('SELECT * FROM semantic_index_runs WHERE id=?', [run.id])!.state
@@ -200,8 +209,9 @@ export class SemanticIndexMaintenance {
       return state() !== 'cancelling' && !!run.current && isRecordingEligible(run.current)
     }
     try {
+      signal.throwIfAborted()
       this.check(run)
-      const profile = await readRemoteEmbeddingSpace()
+      const profile = await readRemoteEmbeddingSpace(signal)
       this.ready = profile.spaceId === run.space
       if (!this.ready) throw new Error('Host semantic space changed or unavailable')
       for (;;) {
@@ -257,12 +267,18 @@ export class SemanticIndexMaintenance {
           this.save(run)
           continue
         }
+        const recordingId = run.current
+        const shouldUseRevision = () => mayPersist() && queryOne<{ full_text: string }>(
+          'SELECT full_text FROM transcripts WHERE recording_id=?', [recordingId]
+        )?.full_text === transcript.full_text
         await getVectorStore().indexTranscript(transcript.full_text, {
-          recordingId: run.current,
+          recordingId,
           expectedProviderId: run.provider,
+          explicitRefresh: true,
           maxBatches: 1,
-          shouldGenerate: mayPersist,
-          shouldPersist: mayPersist,
+          signal,
+          shouldGenerate: shouldUseRevision,
+          shouldPersist: shouldUseRevision,
           onBatchCommitted: (chunks) => {
             run.chunks += chunks
             run.batches++
@@ -277,6 +293,7 @@ export class SemanticIndexMaintenance {
           }
           throw new Error('Recording eligibility changed')
         }
+        if (!shouldUseRevision()) throw new Error('Transcript changed during indexing. Resume to index the current text.')
         const pending = queryOne('SELECT 1 FROM vector_index_pending WHERE recording_id=? AND embed_provider=?', [
           run.current,
           run.provider
@@ -303,6 +320,8 @@ export class SemanticIndexMaintenance {
   }
 }
 let instance: SemanticIndexMaintenance | undefined
+export function isSemanticIndexMaintenanceRunning(): boolean { return instance?.isRunning() ?? false }
+
 export function getSemanticIndexMaintenance(): SemanticIndexMaintenance {
   return (instance ??= new SemanticIndexMaintenance())
 }

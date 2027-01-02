@@ -1,4 +1,7 @@
 import { WebSocketServer, WebSocket } from 'ws'
+import { connectStereo, STEREO_REALTIME_PATH } from './realtime-stereo.mjs'
+
+export { STEREO_REALTIME_PATH }
 
 export const REALTIME_MODEL = 'nvidia/nemotron-3.5-asr-streaming-0.6b'
 export const REALTIME_PATH = '/v1/audio/transcriptions/realtime'
@@ -11,11 +14,12 @@ export function attachRealtimeGateway(server, deps) {
   const sessions = new Set()
   const reject = (socket, status) => socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
   server.on('upgrade', (req, socket, head) => {
-    if (req.url !== REALTIME_PATH) return reject(socket, 404)
+    const stereo = req.url === STEREO_REALTIME_PATH
+    if (!stereo && req.url !== REALTIME_PATH) return reject(socket, 404)
     if (!req.socket.encrypted && !local(req.socket.remoteAddress)) return reject(socket, 426)
     if (!deps.pairing.accepts(req.headers.authorization)) return reject(socket, 401)
-    if (!deps.available()) return reject(socket, 503)
-    if (!deps.state.canAdmit()) return reject(socket, 409)
+    if (!(stereo ? deps.stereoAvailable?.() : deps.available())) return reject(socket, 503)
+    if (!deps.state.canAdmit() || deps.cudaAdmission?.()) return reject(socket, 409)
     const controller = new AbortController()
     deps.state.activeJob = controller // reserve before any asynchronous work
     let accepted = false
@@ -24,7 +28,11 @@ export function attachRealtimeGateway(server, deps) {
     try {
       wss.handleUpgrade(req, socket, head, client => {
         accepted = true
-        void connect(client, controller, release)
+        if (stereo) {
+          const close = () => controller.abort()
+          sessions.add(close)
+          void connectStereo(client, controller, deps, REALTIME_MODEL, () => { sessions.delete(close); release() })
+        } else void connect(client, controller, release)
       })
     } catch { release(); socket.destroy() }
   })

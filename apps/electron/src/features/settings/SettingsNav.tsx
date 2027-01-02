@@ -74,8 +74,9 @@ export function SettingsNav({
             <div key={group} className="space-y-0.5">
               {label && <p className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{label}</p>}
               {items.map((s) => {
+                if (s.id === 'transcription' && matches.has('processing')) return null
                 const Icon = s.icon
-                const isActive = s.id === active
+                const isActive = s.id === active || (s.id === 'processing' && active === 'transcription')
                 return (
                   <button
                     key={s.id}
