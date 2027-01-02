@@ -56,18 +56,22 @@ describe('GenerationProfilesSettings', () => {
     const save = setup({ selections: {}, available: { speed: measuredSpeed, precision: measuredPrecision } })
     const summaries = await screen.findByRole('combobox', { name: 'Recording summaries' })
     expect(screen.queryByText(/measured on this model version/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Code generation ·/)).not.toBeInTheDocument()
 
     fireEvent.change(summaries, { target: { value: 'speed' } })
     expect(await screen.findByText(/125 tokens\/s/)).toBeVisible()
     expect(screen.getByText(/25\/30 Python execution predictions/)).toBeVisible()
+    expect(screen.getByText('Code generation · 12/30 problems solved · 33/81 public examples passed')).toBeVisible()
     expect(screen.getByText(/23\/24 correct simulated calls/)).toBeVisible()
     expect(save).toHaveBeenLastCalledWith({ task: 'summary', binding: measuredSpeed })
 
     fireEvent.change(summaries, { target: { value: 'precision' } })
     expect(await screen.findByText(/47 tokens\/s/)).toBeVisible()
     expect(screen.getByText(/30\/30 Python execution predictions/)).toBeVisible()
+    expect(screen.getByText('Code generation · 19/30 problems solved · 53/81 public examples passed')).toBeVisible()
     expect(screen.getByText(/22\/24 correct simulated calls/)).toBeVisible()
     expect(screen.queryByText(/125 tokens\/s/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Code generation · 12/30 problems solved · 33/81 public examples passed')).not.toBeInTheDocument()
     expect(save).toHaveBeenLastCalledWith({ task: 'summary', binding: measuredPrecision })
   })
 
@@ -75,6 +79,7 @@ describe('GenerationProfilesSettings', () => {
     setup({ selections: { summary: speed }, available: { speed } })
     expect(await screen.findByRole('combobox', { name: 'Recording summaries' })).toHaveValue('speed')
     expect(screen.queryByText(/measured on this model version/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Code generation ·/)).not.toBeInTheDocument()
   })
 
   it('can clear a saved profile when no paired models are available', async () => {
