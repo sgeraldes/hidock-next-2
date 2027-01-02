@@ -164,6 +164,8 @@ export function isSpeakerLinkingUnavailableDetail(detail: string): boolean {
     /ModuleNotFoundError|No module named/i,
     /ImportError:|is required for a normal functioning/i,
     /FFmpeg is required .* not found/i,
+    // The Windows py launcher cannot find the requested Python version.
+    /No suitable Python runtime found/i,
     /GatedRepo|401|403|not authorized|cannot access gated/i,
     /out of memory|MemoryError|resource policy|memory budget|timed out/i
   ]

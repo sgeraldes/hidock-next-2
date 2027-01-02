@@ -55,23 +55,43 @@ export function detectIntent(message: string): RetrievalIntent {
 // ── Temporal grounding ──────────────────────────────────────────────────────
 
 export interface TemporalRange {
-  /** ISO date (YYYY-MM-DD), inclusive. */
+  /** Local calendar date (YYYY-MM-DD), inclusive. */
   start: string
-  /** ISO date (YYYY-MM-DD), inclusive. */
+  /** Local calendar date (YYYY-MM-DD), inclusive. */
   end: string
   /** Human label injected into the prompt ('this week (Jul 20 – Jul 26, 2026)'). */
   label: string
 }
 
-const iso = (d: Date): string => d.toISOString().slice(0, 10)
-const DAY = 24 * 60 * 60 * 1000
+/**
+ * The LOCAL calendar date (YYYY-MM-DD) `d` falls on — the same frame as the
+ * getDay()/getMonth() arithmetic below and the fmt() label the model is shown.
+ * Deliberately NOT toISOString(): that names the UTC date, which east of
+ * Greenwich is the previous day at local midnight (and in JST until 09:00), so
+ * "last month" resolved to May 31 – Jun 29 and "today" asked on a Japanese
+ * morning to yesterday.
+ */
+export function localIsoDate(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+/**
+ * Local midnight `days` calendar days after `d`. Calendar arithmetic, not
+ * `+ n * 24h`: across a DST change a fixed 24h step lands an hour off, and near
+ * midnight that is the neighbouring date (New York, 00:30 on the Monday after
+ * spring-forward: 24h back is Saturday, not Sunday).
+ */
+const addDays = (d: Date, days: number): Date => new Date(d.getFullYear(), d.getMonth(), d.getDate() + days)
 
 /** Monday-start week bounds (matches business usage in both EN and ES). */
 function weekBounds(now: Date, weekOffset: number): { start: Date; end: Date } {
   const day = now.getDay() // 0=Sun
   const mondayOffset = day === 0 ? -6 : 1 - day
-  const monday = new Date(now.getTime() + (mondayOffset + weekOffset * 7) * DAY)
-  const sunday = new Date(monday.getTime() + 6 * DAY)
+  const monday = addDays(now, mondayOffset + weekOffset * 7)
+  const sunday = addDays(monday, 6)
   return { start: monday, end: sunday }
 }
 
@@ -94,28 +114,37 @@ export function resolveTemporalRange(message: string, now: Date = new Date()): T
 
   if (/\b(this week|esta semana)\b/.test(m)) {
     const { start, end } = weekBounds(now, 0)
-    return { start: iso(start), end: iso(end), label: `this week (${fmt(start)} – ${fmt(end)})` }
+    return { start: localIsoDate(start), end: localIsoDate(end), label: `this week (${fmt(start)} – ${fmt(end)})` }
   }
   if (/\b(last week|past week|la semana pasada|la última semana|última semana)\b/.test(m)) {
     const { start, end } = weekBounds(now, -1)
-    return { start: iso(start), end: iso(end), label: `last week (${fmt(start)} – ${fmt(end)})` }
+    return { start: localIsoDate(start), end: localIsoDate(end), label: `last week (${fmt(start)} – ${fmt(end)})` }
   }
   if (/\b(this month|este mes)\b/.test(m)) {
     const { start, end } = monthBounds(now, 0)
-    return { start: iso(start), end: iso(end), label: `this month (${fmt(start)} – ${fmt(end)})` }
+    return { start: localIsoDate(start), end: localIsoDate(end), label: `this month (${fmt(start)} – ${fmt(end)})` }
   }
   if (/\b(last month|el mes pasado|último mes)\b/.test(m)) {
     const { start, end } = monthBounds(now, -1)
-    return { start: iso(start), end: iso(end), label: `last month (${fmt(start)} – ${fmt(end)})` }
+    return { start: localIsoDate(start), end: localIsoDate(end), label: `last month (${fmt(start)} – ${fmt(end)})` }
   }
   if (/\b(today|hoy)\b/.test(m)) {
-    return { start: iso(now), end: iso(now), label: `today (${fmt(now)})` }
+    return { start: localIsoDate(now), end: localIsoDate(now), label: `today (${fmt(now)})` }
   }
   if (/\b(yesterday|ayer)\b/.test(m)) {
-    const y = new Date(now.getTime() - DAY)
-    return { start: iso(y), end: iso(y), label: `yesterday (${fmt(y)})` }
+    const y = addDays(now, -1)
+    return { start: localIsoDate(y), end: localIsoDate(y), label: `yesterday (${fmt(y)})` }
   }
   return null
+}
+
+/**
+ * The `days` local calendar days before today through today — the window used
+ * when a question names none. Local like every other range: computed from UTC,
+ * it ended yesterday until 09:00 in Japan.
+ */
+export function recentRange(days: number, label: string, now: Date = new Date()): TemporalRange {
+  return { start: localIsoDate(addDays(now, -days)), end: localIsoDate(now), label }
 }
 
 /**
@@ -133,10 +162,43 @@ export function dateGroundingPart(now: Date = new Date(), range: TemporalRange |
   return `[DATE GROUNDING: Today is ${today}.${rangeLine} Resolve every relative date in the question against this before answering.]`
 }
 
-/** Is an ISO-ish timestamp inside the range (inclusive)? Tolerant of full ISO datetimes. */
+/**
+ * The local calendar date a STORED timestamp falls on — the frame a
+ * TemporalRange is in. Timestamps are stored as ISO UTC (`toISOString()`), so
+ * their first ten characters name the UTC date, and in Japan everything written
+ * before 09:00 would count as the day before. Zone-less values are UTC as well
+ * — SQLite's CURRENT_TIMESTAMP, and SuperWhisper imports, which keep its UTC
+ * time without the Z (5 of 24 recordings in a measured library) — but Date
+ * reads a zone-less date-time as LOCAL time, so they are pinned to UTC first:
+ * the same reading SQLite gives them in storedDateFilter(). A bare
+ * YYYY-MM-DD is a calendar date, not an instant, and is kept as it is; so is a
+ * value that does not parse (the integrity check reports those), as before.
+ */
+function localDateOf(timestamp: string): string {
+  if (timestamp.length === 10) return timestamp
+  const utc = /(?:Z|[+-]\d\d:\d\d)$/.test(timestamp) ? timestamp : `${timestamp.replace(' ', 'T')}Z`
+  const instant = new Date(utc)
+  return Number.isNaN(instant.getTime()) ? timestamp.slice(0, 10) : localIsoDate(instant)
+}
+
+/**
+ * SQLite interprets stored date-times as UTC unless they carry an offset.
+ * Compute the two midnight boundaries in JS so SQL uses the same local
+ * calendar as the date labels and vector search, even if SQLite's OS timezone
+ * differs from Node's. Date-only values already name their calendar day.
+ */
+function storedDateFilter(expr: string, range: TemporalRange): { sql: string; params: string[] } {
+  const start = new Date(`${range.start}T00:00:00`)
+  const end = addDays(new Date(`${range.end}T00:00:00`), 1)
+  const sql = `CASE WHEN length(${expr}) = 10 THEN date(${expr}) BETWEEN ? AND ?
+    ELSE julianday(${expr}) >= julianday(?) AND julianday(${expr}) < julianday(?) END`
+  return { sql, params: [range.start, range.end, start.toISOString(), end.toISOString()] }
+}
+
+/** Is a stored timestamp inside the range (inclusive), by the local day it falls on? */
 export function inRange(timestamp: string | undefined, range: TemporalRange | null): boolean {
   if (!range || !timestamp) return false
-  const day = timestamp.slice(0, 10)
+  const day = localDateOf(timestamp)
   return day >= range.start && day <= range.end
 }
 
@@ -185,8 +247,9 @@ export function buildActionablesContext(
   const params: string[] = []
   let dateFilter = ''
   if (range && dateScoped) {
-    dateFilter = 'AND substr(a.created_at, 1, 10) BETWEEN ? AND ?'
-    params.push(range.start, range.end)
+    const filter = storedDateFilter('a.created_at', range)
+    dateFilter = `AND ${filter.sql}`
+    params.push(...filter.params)
   }
 
   const rows = queryAll<ActionableRow & { kc_id: string | null; rec_id: string | null; kc_title: string | null; rec_date: string | null }>(
@@ -212,7 +275,7 @@ export function buildActionablesContext(
     if (r.rec_id) recordingIds.add(r.rec_id)
     if (r.kc_id) captureIds.add(r.kc_id)
     const desc = r.description ? ` — ${r.description.slice(0, 280)}` : ''
-    const where = r.kc_title ? ` (from "${r.kc_title}"${r.rec_date ? `, ${r.rec_date.slice(0, 10)}` : ''})` : ''
+    const where = r.kc_title ? ` (from "${r.kc_title}"${r.rec_date ? `, ${localDateOf(r.rec_date)}` : ''})` : ''
     const kind = r.type === 'follow_up_work' ? 'follow-up' : 'action items'
     return `- [${kind}] ${r.title}${desc}${where}`
   })
@@ -260,6 +323,8 @@ export function buildDigestsContext(range: TemporalRange, limit = 12): Structure
   const db = getDatabase()
   if (!db) return empty
 
+  const storedDate = 'COALESCE(r.date_recorded, kc.captured_at)'
+  const filter = storedDateFilter(storedDate, range)
   const rows = queryAll<DigestRow>(
     `SELECT kc.id, kc.title, kc.summary, kc.captured_at, kc.source_recording_id AS rec_id,
             r.date_recorded AS rec_date, m.subject AS subject
@@ -268,10 +333,10 @@ export function buildDigestsContext(range: TemporalRange, limit = 12): Structure
      LEFT JOIN meetings m ON kc.meeting_id = m.id
      WHERE kc.deleted_at IS NULL
        AND TRIM(COALESCE(kc.title, '')) != ''
-       AND substr(COALESCE(r.date_recorded, kc.captured_at, ''), 1, 10) BETWEEN ? AND ?
-     ORDER BY COALESCE(r.date_recorded, kc.captured_at) DESC
+       AND ${filter.sql}
+     ORDER BY ${storedDate} DESC
      LIMIT ?`,
-    [range.start, range.end, String(limit * 3)]
+    [...filter.params, String(limit * 3)]
   )
 
   // Capture-level + recording-level eligibility (shared boundary).
@@ -288,7 +353,7 @@ export function buildDigestsContext(range: TemporalRange, limit = 12): Structure
   const lines = eligible.map((r) => {
     if (r.rec_id) recordingIds.add(r.rec_id)
     captureIds.add(r.id)
-    const date = (r.rec_date ?? r.captured_at ?? '').slice(0, 10)
+    const date = localDateOf(r.rec_date ?? r.captured_at ?? '')
     const summary = r.summary ? ` — ${r.summary.slice(0, 320)}` : ''
     const subject = r.subject && r.subject !== r.title ? ` [meeting: ${r.subject}]` : ''
     return `- ${date}: ${r.title}${subject}${summary}`

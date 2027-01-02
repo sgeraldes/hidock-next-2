@@ -134,6 +134,20 @@ describe('Projects Page', () => {
     expect(item).toBeInTheDocument()
   })
 
+  it('renders punctuation in the linked-items fallback', async () => {
+    mockKnowledgeGetByIds.mockResolvedValueOnce([])
+
+    render(
+      <MemoryRouter>
+        <Projects />
+      </MemoryRouter>
+    )
+
+    fireEvent.click(await screen.findByText('Project Alpha'))
+
+    expect(await screen.findByText('2 linked items — open Library to browse them.')).toBeInTheDocument()
+  })
+
   it('should render status filter tabs', async () => {
     render(
       <MemoryRouter>

@@ -88,6 +88,12 @@ interface ActivityLogOverlayProps {
 function ActivityLogOverlay({ open, onClose, entries, onClear }: ActivityLogOverlayProps) {
   const listRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
+  // Log updates re-render the button with a new callback. Keep Escape wired to
+  // the latest callback while preserving the focus effect for this open session.
+  const onCloseRef = useRef(onClose)
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
 
   // A modal takes the keyboard with it: focus moves into the panel on open,
   // Tab cycles inside it, and focus returns to whatever opened it on close.
@@ -97,7 +103,7 @@ function ActivityLogOverlay({ open, onClose, entries, onClear }: ActivityLogOver
     panelRef.current?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose()
+        onCloseRef.current()
         return
       }
       if (e.key !== 'Tab' || !panelRef.current) return
@@ -122,7 +128,7 @@ function ActivityLogOverlay({ open, onClose, entries, onClear }: ActivityLogOver
       window.removeEventListener('keydown', onKey)
       opener?.focus()
     }
-  }, [open, onClose])
+  }, [open])
 
   useEffect(() => {
     if (open && listRef.current) {

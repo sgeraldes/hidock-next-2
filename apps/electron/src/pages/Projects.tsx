@@ -1038,7 +1038,7 @@ export function Projects() {
                       </div>
                       {knowledgeItems.length === 0 ? (
                         <p className="text-sm text-muted-foreground italic">
-                          {activeProject.knowledgeIds.length} linked {activeProject.knowledgeIds.length === 1 ? 'item' : 'items'} \u2014 open Library to browse them.
+                          {activeProject.knowledgeIds.length} linked {activeProject.knowledgeIds.length === 1 ? 'item' : 'items'} — open Library to browse them.
                         </p>
                       ) : (
                         <div className="space-y-1.5">
