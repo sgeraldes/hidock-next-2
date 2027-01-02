@@ -103,6 +103,27 @@ describe('ActivityLogButton', () => {
     expect(document.activeElement).toBe(opener)
   })
 
+  it('preserves focus on a control when a new entry arrives and restores the opener on close', () => {
+    const first = entry({ message: 'First' })
+    setupLog([first])
+    const { rerender } = render(<ActivityLogButton />)
+    const opener = screen.getByRole('button', { name: /activity log/i })
+    opener.focus()
+    fireEvent.click(opener)
+    const clear = screen.getByRole('button', { name: 'Clear activity log' })
+    clear.focus()
+
+    setupLog([first, entry({ message: 'Second' })])
+    rerender(<ActivityLogButton />)
+
+    expect(screen.getByText('Second')).toBeInTheDocument()
+    expect(clear).toHaveFocus()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(opener).toHaveFocus()
+  })
+
   it('clears the log from the overlay', () => {
     setupLog([entry({ message: 'Boom', type: 'error' })])
     render(<ActivityLogButton />)
