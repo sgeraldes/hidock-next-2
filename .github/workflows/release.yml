@@ -43,7 +43,7 @@ jobs:
       - name: Reject unreviewed secrets
         shell: bash
         run: |
-          python -m pip install detect-secrets
+          python -m pip install detect-secrets 'cryptography>=42,<51'
           git grep -Il -e . -- . | grep -v '^.secrets.baseline$' | xargs -n 100 detect-secrets-hook --baseline .secrets.baseline
       - name: Install and build shared packages
         # better-sqlite3 13 ships its Node-API binary in the package
