@@ -26,10 +26,11 @@ documenta el índice externo y las técnicas de adaptación en inferencia.
 - La pantalla de selección muestra las métricas de Speed y Precision solo
   cuando la revisión preparada coincide con la revisión medida. Los otros
   candidatos se conservan en el cuadro de puntajes.
-- Processing y los perfiles ya están en `main` local, commit `86c745c7`.
-  El registro de integración verificó autoría, build y pruebas. El servicio
-  habitual continuaba en 0.6.4 al corte. Falta verificar publicación y uso
-  efectivo de la nueva versión en la instalación habitual.
+- Processing y los perfiles se publicaron en `main` remoto, commit
+  `f06b122ef8f9c2f134bf3ae28d98b3d1c88bd11f`, con CI aprobado. El servicio
+  habitual sigue en 0.6.4 durante el benchmark. La activación de 0.6.5
+  requiere la siguiente ventana de operación y un chequeo desde Next.
+  [PR #222](https://github.com/sgeraldes/hidock-next-2/pull/222).
 - Gemma 4 12B Heretic, Inkling 2 Mini y Nemotron Bolt completaron el control
   ASR a solas. A 8K y 32K, el runner anterior rehusó cargar los modelos
   ante la primera muestra fuera de los umbrales de GPU/RAM. Los recibos se
@@ -79,6 +80,132 @@ ocupada. Inkling conserva su candidatura para OCR interactivo. Para tareas de
 texto, usar los resultados de calidad por tarea antes de elegir por consumo.
 
 Resultados actualizados al 21 dic. 2026, 02:27 UTC. Nueve variantes verificadas por SHA-256. La primera ronda de velocidad se ejecutó el 20 dic. de 04:28 a 04:57 UTC. Ocho mediciones de velocidad provienen de esa ronda y Qwen3.6 aporta su repetición con colocación explícita. RTX 4090, llama.cpp b13489, tres repeticiones de pp512 y tg128. Los resultados de calidad de la primera ronda usaron un servidor con contexto 2048. Los resultados públicos corresponden a la ronda posterior.
+
+### Selección inicial por tarea y hardware
+
+| Tarea | Primera opción según la evidencia | Qué decide el siguiente nivel |
+|---|---|---|
+| Traducción ES↔EN | Glimmer INT4 por calidad general en FLORES. Qwen4 IQ2_XS para traducción breve de Next con menor p95 y preservación de los 40 literales. | Elegir Bolt si el límite de latencia pesa más y la reducción de chrF++ es aceptable para el tipo de texto. |
+| Herramientas | Qwen4 IQ2_XS para llamadas requeridas, 23/24. Bolt cuando el modelo también decide si debe abstenerse, 13/16 y 35/40 combinados. | Mantener validación de parámetros y permisos. Los resultados provienen de simulación BFCL. |
+| Visión | Qwen4 IQ2_XS para gráficos, 16/20. Inkling 2 Mini para OCR interactivo, 13/20 y 10 aciertos antes de cinco segundos. | Extracción de campos requiere otra ruta o revisión. El grupo medido obtuvo 0/5 por variante. |
+| Programación | Glimmer INT4 como referencia de predicción de ejecución, 30/30. | Selección para escribir código después de calificar soluciones generadas. Cada problema aporta ejemplos públicos con sus entradas y salidas. |
+| ASR activo y texto ligero | Bolt deja el mayor margen de VRAM y tiempo de ASR en el control concurrente. | Elegir Glimmer o Qwen4 para tareas de mayor exigencia y decidir la concurrencia según la calidad requerida. |
+
+Para un perfil de **8 GiB**, Bolt y Nanbeige 3B son los primeros candidatos
+por sus picos incrementales observados. Para **12 GiB**, Gemma 4 12B aporta
+una opción de visión con menor memoria. Para **16 GiB**, Qwen4 IQ2_XS entra
+en el presupuesto incremental observado de texto. Para la **RTX 4090**
+se midieron las nueve variantes, con colocación híbrida donde se indica.
+Los tres perfiles menores son simulaciones. La siguiente ronda ajusta
+capas al presupuesto y verifica doce tareas por colocación.
+
+La tarea de captura de código se inició el 2 de enero. El ensayo de perfiles
+espera su cierre mediante el Programador de tareas y verifica que no haya un
+servidor de inferencia del banco activo. Después se repite el diagnóstico de
+Qwen3.6 sobre casos de visión y traducción con controles de razonamiento.
+El diagnóstico contrasta dos configuraciones operativas, razonamiento
+deshabilitado con 768 tokens y razonamiento por defecto con 1.536.
+El análisis pareado registra entrega, truncamiento, error y acierto de
+visión. Para atribuir una diferencia a un solo parámetro haría falta
+mantener fijo el otro. La calidad de traducción se califica con chrF++
+sobre las mismas referencias.
+
+En la tanda completa de generación de código, Qwen3.6 agotó los
+2.048 tokens en los 30 intentos, con razonamiento registrado y respuesta
+final vacía. El calificador registró 0/30 y ningún error de captura. Glimmer
+INT4 logró 19/30 en los mismos problemas. Se preparó una repetición con los
+mismos 30 problemas, 2.048 tokens y 32/41 capas CUDA, deshabilitando solo
+el razonamiento. Esta repetición permite comprobar si recuperar la
+respuesta final también recupera soluciones que pasen los ejemplos.
+La repetición conserva un recibo separado. WORKSTATION aplica el mismo
+calificador aislado una vez que confirma los 30 IDs y coteja el contexto
+y las capas CUDA con la corrida de referencia.
+
+Gemma 4 12B Heretic Q4_K_M obtuvo **0/30** con 49/49 capas CUDA.
+Los 30 intentos llegaron al límite de 2.048 tokens y dejaron vacía la
+respuesta final. Ningún problema tiene latencia a una solución correcta
+en esta configuración. La repetición de Gemma
+mantiene los 30 problemas, el presupuesto de 2.048 tokens y las 49/49
+capas CUDA, y deshabilita el razonamiento. Sus resultados se guardan y
+califican por separado de los de Qwen3.6.
+La ampliación de candidatos reutiliza el archivo de modelos en WORKSTATION.
+Nanbeige 33B Heretic Q4_K_M y K2 Horizon 32B Heretic Q4_K_M ya tienen
+copias con huella verificada en ese archivo. El banco de GAMESTATION
+reserva una sola copia temporal de candidato por vez y registra la
+variante exacta antes de medirla. La validación del archivo acredita
+la disponibilidad del peso para el ensayo.
+Los tres candidatos ampliados tienen pesos archivados y verificados:
+Nanbeige 33B, K2 Horizon 32B y K2 Horizon MoVA 36B. Su banco registra
+por separado el microbenchmark de 512 tokens de entrada y 128 de
+generación con tres repeticiones y el pase de 131 casos de texto.
+La telemetría del pase de texto conserva los picos del equipo y sus
+muestras, y cada caso conserva la colocación CUDA de su servidor.
+En particular, Qwen4 IQ2_XS se ensaya con presupuestos incrementales de
+10.240 y 14.336 MiB para representar perfiles de 12 y 16 GiB. Se comprueban
+los dos fragmentos GGUF antes de la carga. La prueba pendiente verifica
+por separado que la colocación entra en el presupuesto y qué calidad
+conserva en los doce casos de texto.
+
+### Reproducción del puntaje de generación de código
+
+La tanda usa 30 problemas de AtCoder de LiveCodeBench Lite `test6`, diez
+por nivel y 81 ejemplos públicos. El manifiesto activo se reconstruye con
+`fixture-expand.py`. La huella del archivo `fixture-selection.json` en las
+dos máquinas es
+`320703109e2be1129bae72d95dc02ccdeff863d48b488abf52ac7782cb62aa66`.
+El banco pide un programa Python por problema y usa 2.048 tokens de salida,
+temperatura 0, semilla 19 y caché de prompt desactivada. El calificador en
+WORKSTATION ejecuta cada programa en aislamiento y exige que pasen todos
+los ejemplos públicos del problema. Se guardan los intentos, los resultados
+por nivel y el p95 sobre las soluciones que pasan. Este puntaje mide
+ejemplos públicos, con cobertura distinta de la evaluación oficial de
+pruebas ocultas de LiveCodeBench. [Metodología de LiveCodeBench](https://arxiv.org/abs/2403.07974).
+
+La comparación pareada usa los mismos IDs y exige el mismo número de
+ejemplos por problema. Publica aciertos compartidos, exclusivos y fallos
+de ambos. La razón mediana de latencia toma únicamente los problemas
+resueltos por las dos variantes y acompaña el número de pares. Se puede
+reconstruir con `compare-paired-grades.cjs` en el directorio de calificación.
+Los recibos completos generan `public-generation-summary.json`, que
+conserva el desglose por dificultad, los tiempos y las comparaciones
+con Glimmer INT4. El cuadro preliminar refleja únicamente los puntajes
+respaldados por un recibo completo.
+
+El banco guarda cada caso por ID. `audit-queue.cjs` verifica IDs duplicados,
+contrasta los recibos con los casos capturados y enumera los IDs que faltan.
+Si hay que reanudar una tanda detenida, la configuración retoma los IDs
+pendientes y conserva los recibos de los intentos ya ejecutados.
+
+Glimmer INT4 logró **19/30 problemas** y 53/81 ejemplos públicos. Por nivel
+acertó 9/10 fáciles, 7/10 intermedios y 3/10 difíciles. Cuatro programas
+fallaron al menos un ejemplo, siete respuestas agotaron la salida y no hubo
+errores de captura. Entre los 19 aciertos, el p95 fue 41,75 s. El 30/30 de
+predicción de ejecución figura en otra columna porque pide un resultado de
+un programa dado. La evidencia de generación está en
+`.diagnostics/glimmer15/analysis/livecodebench-generate/20270102-glimmer-int4-grades.json`.
+
+Glimmer Q4_K_M logró **21/30 problemas** y 58/81 ejemplos, con 9/10
+fáciles, 8/10 intermedios y 4/10 difíciles. Dos programas fallaron
+ejemplos y siete respuestas se truncaron. El p95 entre aciertos fue
+81,14 s. En el pareo, ambos acertaron 18 problemas, INT4 tuvo un acierto
+exclusivo y Q4_K_M tuvo tres. Ambos fallaron ocho. En los 18 aciertos
+compartidos, la razón mediana de latencia Q4_K_M/INT4 fue 2,17. Q4_K_M
+es candidato para generación de código en segundo plano si dos aciertos
+adicionales en esta muestra justifican esperar más. INT4 ofrece una
+respuesta más rápida en los aciertos comunes. Las configuraciones
+observadas usaron 48/53 y 53/53 capas CUDA, respectivamente. El resultado
+compara las configuraciones completas, incluida la colocación.
+
+### Auditoría reproducible de cobertura
+
+`verify-evidence-lineup.cjs` coteja el manifiesto de nueve variantes con
+los recibos de velocidad, las ventanas completas de memoria, las dos
+direcciones FLORES y los 40 casos BFCL. Las cuatro categorías tienen
+datos para las nueve variantes. Visión tiene 40 intentos para cada una
+de siete variantes. Nanbeige 3B y Bolt figuran sin ruta de proyector
+compatible. Cinco finalistas verificaron ambos contextos con ASR.
+La auditoría también lista qué variantes tienen el recibo de generación
+y cuáles siguen pendientes, sin imputar puntajes para las tandas en curso.
 
 ## Estado de las decisiones
 
