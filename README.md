@@ -1,16 +1,39 @@
-# Next
+<h1 align="center">Next</h1>
 
-Next is a local-first desktop workspace for recordings, meetings, and the knowledge they contain. Import files or sync recordings from a compatible HiDock, connect them to your calendar, and turn conversations into searchable transcripts, summaries, decisions, and action items.
+<p align="center">A local-first desktop workspace for recordings, meetings, and the knowledge they contain.</p>
 
-[Download Next for Windows](https://github.com/sgeraldes/hidock-next-2/releases/latest) · [Firmware Support](docs/devices/firmware-support.md) · [Get help](https://github.com/sgeraldes/hidock-next-2/discussions)
+<p align="center">
+  <a href="https://github.com/sgeraldes/hidock-next-2/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/sgeraldes/hidock-next-2?label=release&amp;color=2ea44f"></a>
+  <a href="https://github.com/sgeraldes/hidock-next-2/releases"><img alt="Release downloads" src="https://img.shields.io/github/downloads/sgeraldes/hidock-next-2/total?label=downloads&amp;color=007ec6"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <a href="#install"><img alt="Platform: Windows installer" src="https://img.shields.io/badge/platform-Windows-6f42c1"></a>
+  <a href="https://github.com/sgeraldes/hidock-next-2/actions/workflows/ci.yml"><img alt="CI status on main" src="https://github.com/sgeraldes/hidock-next-2/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/sgeraldes/hidock-next-2/releases/latest"><img alt="Download Next for Windows" src="https://img.shields.io/badge/Download_for_Windows-0969DA?style=for-the-badge&amp;logo=github&amp;logoColor=white"></a>
+  <a href="https://github.com/sgeraldes/hidock-next-2/discussions"><img alt="Get help in GitHub Discussions" src="https://img.shields.io/badge/Get_help-30363D?style=for-the-badge&amp;logo=github&amp;logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="#what-you-can-do">Features</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="docs/devices/firmware-support.md">Firmware Support</a> ·
+  <a href="#community">Community</a> ·
+  <a href="#license">License</a>
+</p>
 
 ![Original Next 2.0 cover artwork](docs/assets/hidock-next-hero.png)
+
+Import files or sync recordings from a compatible HiDock, connect them to your calendar, and turn conversations into searchable transcripts, summaries, decisions, and action items.
 
 ## Custom firmware for HiDock H1E
 
 The Next project develops experimental **HiDock H1E custom firmware** for more control over recording and better visibility into microphone activity. Firmware capabilities vary by build. Next also works with supported stock firmware and can run standalone without a device. [See what the firmware adds and how support works](docs/devices/firmware-support.md).
 
-## A closer look at Next
+## Screenshots
 
 Screenshots from the current Next desktop development build, using sample data. The released installer may look different.
 
@@ -36,7 +59,7 @@ See the models available on a paired computer for transcription, speaker diariza
 
 Explore how decisions, work, people, and meetings connect over time.
 
-![Next Context Graph with connected sample nodes organized by category and date](docs/assets/next-graph.png)
+![Next Context Graph Atlas showing a product launch linked to meetings, people, and decisions](docs/assets/next-graph.png)
 
 ## What you can do
 
@@ -50,11 +73,13 @@ Explore how decisions, work, people, and meetings connect over time.
 
 Download the Windows installer from the [latest release](https://github.com/sgeraldes/hidock-next-2/releases/latest). To use the latest source, follow the build instructions below.
 
-## Privacy
+## Privacy and device safety
 
 Next stores recordings, transcripts, metadata, and the knowledge graph locally by default. Features using a hosted provider send the inputs needed for that operation. Review the provider configured for each step before processing sensitive material.
 
-Next records retrieval activity locally by default. Query text is encrypted and erased after 30 days. Trace records are deleted after 90 days, with a 1 GiB cap. In **Settings → Assistant**, turn off **Record queries** to stop recording or turn off **Keep the text of my queries** to erase stored query text.
+Query recording is on by default for chat, Explore, and agents. Next stores this activity in `<data folder>\traces\retrieval-traces.db`. Query text is encrypted and erased after 30 days. Trace records are deleted after 90 days, with a 1 GiB cap. In **Settings > Assistant**, turn off **Record queries** to stop recording or turn off **Keep the text of my queries** to erase stored query text. Nothing leaves the machine through query recording.
+
+For hardware testing, follow the [device safety guide](docs/devices/README.md#safe-development-and-hardware-validation).
 
 ## Build from source
 
@@ -75,6 +100,12 @@ npm run dev
 
 On Windows, `build-electron.bat` builds the app and `run-electron.bat` starts development mode. See the [Electron developer guide](apps/electron/README.md) for checks and the [device integration guide](docs/devices/README.md) for hardware details.
 
+## Documentation
+
+- [Firmware Support](docs/devices/firmware-support.md) covers the experimental HiDock H1E firmware.
+- [Device integration](docs/devices/README.md) covers compatible hardware and device features.
+- [Electron developer guide](apps/electron/README.md) covers the desktop app and development checks.
+
 ## Community
 
 - [Discussions](https://github.com/sgeraldes/hidock-next-2/discussions) for setup questions, hardware experiences, and workflow ideas.
@@ -82,5 +113,9 @@ On Windows, `build-electron.bat` builds the app and `run-electron.bat` starts de
 - [Contributing](CONTRIBUTING.md) for development and testing. When reporting a problem, include only relevant, sanitized log excerpts.
 - [Community migration notes](docs/community-migration.md) for fixes carried into 2.0 and their attribution.
 - [HiDock Light](https://github.com/sgeraldes/hidock-light) for focused device management.
+
+## License
+
+Next is released under the [MIT License](LICENSE).
 
 HiDock is a trademark of its respective owner. Next is an independent community project.
