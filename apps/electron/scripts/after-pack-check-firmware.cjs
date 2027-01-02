@@ -1,7 +1,7 @@
 'use strict'
 // Preserve the existing packed-Electron native-binding check, then read back
 // the actual image shipped beside that executable. Neither check opens USB.
-const { readFileSync } = require('node:fs')
+const { existsSync, readdirSync, readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { createHash } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
@@ -20,15 +20,23 @@ exports.default = async context => {
   const integrity = verifyPackedAsar(join(resources, 'app.asar'))
   console.log(`  • ASAR integrity: ${integrity.verified} packed files verified; ${integrity.main} parsed`)
   await nativeCheck(context)
-  const bytes = new Uint8Array(readFileSync(join(resources, 'firmware', 'h1e-rea-hardened.bin')))
-  const sha256 = createHash('sha256').update(bytes).digest('hex'), metadata = parseFirmwareImage(bytes)
-  if (sha256 !== ACCEPTED_H1E_FIRMWARE.sha256 || bytes.length !== ACCEPTED_H1E_FIRMWARE.bytes || metadata?.versionNumber !== ACCEPTED_H1E_FIRMWARE.versionNumber || metadata.versionName !== '6.3.4_restore001') throw Error('Packed firmware resource does not match the exact qualified image')
-  console.log(`  • firmware check: actual packed resource ${sha256}, ${bytes.length} bytes; installation unverified`)
-  const forward = new Uint8Array(readFileSync(join(resources, 'firmware', 'h1e-stock-forward.bin')))
-  const forwardMetadata = parseFirmwareImage(forward)
-  if (createHash('sha256').update(forward).digest('hex') !== ACCEPTED_H1E_FORWARD_STOCK_RESTORE.sha256 || forward.length !== ACCEPTED_H1E_FORWARD_STOCK_RESTORE.bytes ||
-    forwardMetadata?.versionNumber !== ACCEPTED_H1E_FORWARD_STOCK_RESTORE.versionNumber || forwardMetadata.versionName !== '6.3.5_reaRestore2') throw Error('Packed forward stock resource failed exact pin or container checks')
-  console.log('  • forward stock check: exact pinned container shipped; physical restoration unverified')
+  if (process.env.HIDOCK_PUBLIC_PACKAGE === '1') {
+    const firmwarePath = join(resources, 'firmware')
+    if (existsSync(firmwarePath) && readdirSync(firmwarePath).length > 0) {
+      throw Error('A public package must not contain device firmware')
+    }
+    console.log('  • public package contains no device firmware')
+  } else {
+    const bytes = new Uint8Array(readFileSync(join(resources, 'firmware', 'h1e-rea-hardened.bin')))
+    const sha256 = createHash('sha256').update(bytes).digest('hex'), metadata = parseFirmwareImage(bytes)
+    if (sha256 !== ACCEPTED_H1E_FIRMWARE.sha256 || bytes.length !== ACCEPTED_H1E_FIRMWARE.bytes || metadata?.versionNumber !== ACCEPTED_H1E_FIRMWARE.versionNumber || metadata.versionName !== '6.3.4_restore001') throw Error('Packed firmware resource does not match the exact qualified image')
+    console.log(`  • firmware check: actual packed resource ${sha256}, ${bytes.length} bytes; installation unverified`)
+    const forward = new Uint8Array(readFileSync(join(resources, 'firmware', 'h1e-stock-forward.bin')))
+    const forwardMetadata = parseFirmwareImage(forward)
+    if (createHash('sha256').update(forward).digest('hex') !== ACCEPTED_H1E_FORWARD_STOCK_RESTORE.sha256 || forward.length !== ACCEPTED_H1E_FORWARD_STOCK_RESTORE.bytes ||
+      forwardMetadata?.versionNumber !== ACCEPTED_H1E_FORWARD_STOCK_RESTORE.versionNumber || forwardMetadata.versionName !== '6.3.5_reaRestore2') throw Error('Packed forward stock resource failed exact pin or container checks')
+    console.log('  • forward stock check: exact pinned container shipped; physical restoration unverified')
+  }
   const archName = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }[context.arch]
   if (context.electronPlatformName === process.platform && archName === process.arch) {
     const name = context.packager.appInfo.productFilename
