@@ -1,6 +1,6 @@
 # Code of conduct
 
-Everyone who participates in HiDock Next deserves to be treated with respect. This applies to issues, pull requests, code reviews, discussions, and other project spaces.
+Everyone who participates in Next deserves to be treated with respect. This applies to issues, pull requests, code reviews, discussions, and other project spaces.
 
 Give constructive feedback about the work. Assume that people have different experience, backgrounds, and access needs. Respect boundaries and protect other people's privacy.
 

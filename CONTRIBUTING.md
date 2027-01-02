@@ -1,4 +1,4 @@
-# Contributing to HiDock Next
+# Contributing to Next
 
 You can help by reporting a problem, suggesting an improvement, improving the documentation, or opening a pull request.
 

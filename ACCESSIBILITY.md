@@ -1,6 +1,6 @@
 # Accessibility
 
-HiDock Next aims to support keyboard navigation and assistive technology in the Electron app. Accessibility reports help us identify barriers in specific versions and workflows.
+Next aims to support keyboard navigation and assistive technology in the Electron app. Accessibility reports help us identify barriers in specific versions and workflows.
 
 ## Report a barrier
 

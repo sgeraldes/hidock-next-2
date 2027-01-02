@@ -1,5 +1,7 @@
 # HiDock device documentation
 
+For an overview of the experimental HiDock H1E firmware and what it adds to Next, see [Firmware Support](firmware-support.md).
+
 Current status at **12 October 2026, 23:19 UTC**: the everyday H1E runs custom **393988 /6.3.4_restore001** after the frozen image was flashed and automatically rebooted at 22:33:37 UTC. Same-device identity/capability/idle/card readbacks confirm operation, not a full installed-image SHA attestation. The current app transfer-contract run passed on 393988: 586-entry catalog/paging, bounded reads, owned-fixture match and exact 2,027,676-byte SHA-matched download. The 25-item ledger is **5 verified (A06, I01, I03, I04, P06), 15 in progress, 5 open**; this is scoped progress, not full completion, and P07 remains partial. See [flash evidence](../../research/rea/completion630-lab/runtime/current-custom393988-flash.json), [transfer evidence](../../research/rea/completion630-lab/runtime/current-transfer-contracts-1791844924345.json), [active iteration plan](active-iteration-plan.md) and [completion checklist](completion-checklist.md). Development/console delivery is the current target; installer/release qualification is parked.
 
 
