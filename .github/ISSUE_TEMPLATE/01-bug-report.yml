@@ -1,0 +1,58 @@
+name: Bug report
+description: Report a reproducible problem in HiDock Next, including an accessibility barrier.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before filing a report. For setup or usage questions, use [Discussions](https://github.com/sgeraldes/hidock-next-2/discussions). For a vulnerability, follow the [security policy](https://github.com/sgeraldes/hidock-next-2/security/policy).
+
+        This report is public. Use sample data and omit recordings, transcripts, databases, complete logs, credentials, and identifying information.
+  - type: input
+    id: app-version
+    attributes:
+      label: HiDock Next version
+      description: Enter the installed version or the commit if you built from source.
+    validations:
+      required: true
+  - type: input
+    id: operating-system
+    attributes:
+      label: Operating system
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the affected screen or workflow and any settings needed to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: HiDock model and firmware version
+      description: Fill this in if the issue involves a HiDock device. Omit the serial number.
+  - type: input
+    id: accessibility
+    attributes:
+      label: Assistive technology or input method
+      description: Include the tool and version if relevant, such as a screen reader.
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: If useful, add a short redacted log excerpt or a screenshot with sample data. Review all attachments before sharing.

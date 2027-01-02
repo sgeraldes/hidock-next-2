@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Setup and usage questions
+    url: https://github.com/sgeraldes/hidock-next-2/discussions
+    about: Ask for help and share tips with the community.
+  - name: Security vulnerability
+    url: https://github.com/sgeraldes/hidock-next-2/security/policy
+    about: Follow the instructions for reporting a vulnerability privately.

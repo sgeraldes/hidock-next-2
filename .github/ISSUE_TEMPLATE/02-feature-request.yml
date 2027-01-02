@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new capability or an improvement to an existing workflow.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before filing a request. For setup or usage questions, use [Discussions](https://github.com/sgeraldes/hidock-next-2/discussions). This request is public. Use sample data and keep recordings, credentials, and personal information private.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workflow, what gets in the way, and how it affects you.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What outcome would help?
+      description: Describe what you would like to be able to do in HiDock Next.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Share an existing workaround, a related issue, or a relevant HiDock model or firmware version.
