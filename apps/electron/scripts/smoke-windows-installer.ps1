@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $installDir = Join-Path $env:RUNNER_TEMP 'Next'
 $profileDir = Join-Path $env:RUNNER_TEMP 'NextProfile'
 $env:HIDOCK_DEV_USERDATA = $profileDir
-$env:HIDOCK_RECOVERY_MODE = '1'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 
 function Install-Next([string]$Installer) {
   $process = Start-Process -FilePath $Installer -ArgumentList '/S', "/D=$installDir" -PassThru
@@ -17,7 +17,9 @@ function Install-Next([string]$Installer) {
 function Test-NextWindow([string]$Version) {
   $exe = Join-Path $installDir 'HiDock Next.exe'
   $actual = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-  if ($actual.Trim() -ne $Version) { throw "Expected version $Version, found $actual" }
+  if ($actual.Trim() -notin @($Version, "$Version.0")) {
+    throw "Expected version $Version, found $actual"
+  }
 
   $process = Start-Process -FilePath $exe -PassThru
   try {
@@ -26,8 +28,12 @@ function Test-NextWindow([string]$Version) {
       Start-Sleep -Seconds 2
       $process.Refresh()
       if ($process.HasExited) { throw "Next exited during startup: $($process.ExitCode)" }
-      if ($process.MainWindowHandle -ne 0 -and $process.MainWindowTitle -eq 'HiDock Next' -and
-          (Test-Path (Join-Path $profileDir 'config.json'))) {
+      if ($process.MainWindowHandle -eq 0 -or $process.MainWindowTitle -ne 'HiDock Next') { continue }
+      $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+      $configPath = Join-Path $profileDir 'config.json'
+      if ($window.Current.BoundingRectangle.Width -lt 800 -or !(Test-Path -LiteralPath $configPath)) { continue }
+      $settings = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+      if (Test-Path -LiteralPath (Join-Path $settings.storage.dataPath 'data/hidock.db')) {
         Write-Output "Next $Version opened its desktop window and initialized its profile."
         return
       }
