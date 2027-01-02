@@ -171,6 +171,31 @@ conserva el desglose por dificultad, los tiempos y las comparaciones
 con Glimmer INT4. El cuadro preliminar refleja únicamente los puntajes
 respaldados por un recibo completo.
 
+Los límites de salida y de observación se registran por separado. Una
+respuesta con `finish_reason=length` agotó el presupuesto del modelo.
+Un timeout de captura agotó la espera HTTP de 120 s y cuenta como
+intento sin solución verificable dentro de esa ventana. Por ejemplo,
+Qwen3.8 entregó texto final en cuatro de los primeros cinco casos y
+agotó la espera en el quinto. Su calidad se califica al cerrar la tanda.
+Las tres primeras expiraciones quedaron confirmadas en el registro
+del servidor: llama.cpp canceló cada solicitud, liberó su única ranura
+y comenzó el siguiente problema. El análisis conserva los IDs que
+expiraron para una comparación posterior con otra ventana, si hace falta.
+La calificación principal sigue usando la misma ventana para todos.
+En los primeros diez casos de Qwen3.8, las cuatro respuestas entregadas
+corresponden a problemas fáciles. Las seis expiraciones ocurrieron en
+los cuatro intermedios y dos difíciles de ese corte. Es un resultado
+parcial de latencia por nivel y la tanda completa conserva el orden fijo.
+Con los diez problemas fáciles ya completos, el calificador aislado
+confirmó **10/10** y 27/27 ejemplos públicos, con p95 de 78,42 s en
+ese nivel. El puntaje de los 30 problemas se publica al cerrar los
+intermedios y difíciles. Recibo `qwen38-easy-preview-grades.json`.
+Quedó preparada una repetición diagnóstica de hasta cuatro casos que
+expiraron y dos controles con respuesta, con ventana de 240 s. Conserva
+los 2.048 tokens, el contexto 8K y las 61/66 capas CUDA de la referencia.
+Su resultado se reporta aparte para distinguir recuperación de entrega
+del puntaje dentro de los 120 s del banco principal.
+
 El banco guarda cada caso por ID. `audit-queue.cjs` verifica IDs duplicados,
 contrasta los recibos con los casos capturados y enumera los IDs que faltan.
 Si hay que reanudar una tanda detenida, la configuración retoma los IDs
@@ -206,6 +231,32 @@ de siete variantes. Nanbeige 3B y Bolt figuran sin ruta de proyector
 compatible. Cinco finalistas verificaron ambos contextos con ASR.
 La auditoría también lista qué variantes tienen el recibo de generación
 y cuáles siguen pendientes, sin imputar puntajes para las tandas en curso.
+
+Qwen3.8 Q4_K_XL terminó con **10/30 problemas** y 27/81 ejemplos
+públicos, todos los aciertos en el nivel fácil. En dificultad intermedia
+hubo seis vencimientos y cuatro truncamientos. En difícil, cuatro
+vencimientos y seis truncamientos. El p95 entre los diez aciertos fue
+78,42 s. En los nueve problemas correctos para ambos modelos, la mediana
+pareada de latencia Qwen3.8/Glimmer INT4 fue 4,83. Glimmer aportó diez
+aciertos exclusivos y Qwen3.8 uno. Esto acota el uso de la configuración
+actual de Qwen3.8 para generar código dentro de 120 s. La repetición
+diagnóstica con una ventana mayor conserva su propio resultado.
+
+Inkling 2 Mini IQ4_NL obtuvo **12/30 problemas** y 32/81 ejemplos.
+Los 18 restantes agotaron los tokens. Acertó 9/10 fáciles, 3/10
+intermedios y 0/10 difíciles. El p95 entre aciertos fue 14,41 s.
+En los once aciertos comunes con Glimmer INT4, Inkling tardó 1,60×
+en la mediana pareada. El p95 marginal de Inkling reúne un conjunto
+de aciertos más pequeño. Glimmer mantiene el mejor balance interactivo
+en el pareo y Inkling conserva su candidatura para OCR.
+
+Nanbeige 3B Q4_K_M obtuvo **11/30 problemas** y 29/81 ejemplos.
+Acertó 9/10 fáciles, 2/10 intermedios y ninguno de los difíciles.
+Los 19 restantes agotaron los tokens, con 45/45 capas CUDA y sin
+errores de captura. El p95 sobre los once aciertos fue 12,22 s.
+Glimmer INT4 resolvió esos mismos once problemas y ocho más. La razón
+mediana Nanbeige/Glimmer fue 1,01 en los aciertos comunes. Nanbeige
+conserva la candidatura para texto ligero por su uso de memoria.
 
 ## Estado de las decisiones
 
@@ -768,11 +819,16 @@ asistente y resúmenes. VoxCPM2 recibe texto y genera voz. OpenBMB publica
 2.000 millones de parámetros, 30 idiomas, salida a 48 kHz y licencia
 Apache 2.0 para código y pesos. El RTF publicado para la RTX 4090 es de
 aproximadamente 0,3 con el ejecutor de referencia y 0,13 con aceleración.
-Son cifras de OpenBMB. [Repositorio y documentación oficial](https://github.com/OpenBMB/VoxCPM).
+OpenBMB estima 8 GB de VRAM y publica 3,80 % de error de reconocimiento
+sobre voz sintetizada en español en CV3-eval. Esta es una medida de
+inteligibilidad de salida TTS bajo el protocolo del autor.
+[Repositorio y documentación oficial](https://github.com/OpenBMB/VoxCPM#-performance).
 
-Estado del puntaje en Next: **Sin medir**. Para la ficha TTS corresponden
-inteligibilidad, pronunciación de nombres y siglas, tiempo hasta el primer
-fragmento de audio, RTF y VRAM. WER de transcripción y DER de diarización no
-aplican como puntaje del producto. La primera prueba puede usar párrafos de
-Next y la voz predeterminada, con VoxCPM 1.5 como candidato de menor tamaño si
-el presupuesto de GPU lo amerita.
+Estado del puntaje en Next **Sin medir**. Comparar la voz predeterminada
+con el sintetizador actual, usando el mismo conjunto de párrafos en
+español con nombres, siglas, cifras y cambios de idioma. Registrar
+inteligibilidad, errores de pronunciación, primer fragmento de audio en
+frío y caliente, RTF y pico de VRAM. Conservar la configuración y
+revisión exactas de cada ejecutor. La variante VoxCPM 1.5 queda como
+referencia de menor memoria para inglés y chino, sus idiomas publicados.
+[Ficha de VoxCPM 1.5](https://huggingface.co/openbmb/VoxCPM1.5).
