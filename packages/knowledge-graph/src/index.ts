@@ -4,7 +4,9 @@ export type { NodeType, EdgeType } from './schema.js'
 export { KnowledgeGraphStore, deleteEdgesCleanly, runInGraphTransaction } from './graph-store.js'
 export type { GraphDb, GraphNode, GraphEdge, UpsertNodeInput, UpsertEdgeInput } from './graph-store.js'
 
-export { extractGraphFromTranscript } from './extract.js'
+export {
+  buildGraphExtractionPrompt, extractGraphFromTranscript, mergeGraphExtractionParts, parseGraphExtractionOutput
+} from './extract.js'
 export type {
   LlmExtractor,
   ExtractionResult,
