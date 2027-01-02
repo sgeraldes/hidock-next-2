@@ -4,7 +4,7 @@ Next is a local-first desktop workspace for recordings, meetings, and the knowle
 
 [Download Next for Windows](https://github.com/sgeraldes/hidock-next-2/releases/latest) · [Firmware Support](docs/devices/firmware-support.md) · [Get help](https://github.com/sgeraldes/hidock-next-2/discussions)
 
-![Illustration of connected sources converging into the Next knowledge workspace](docs/assets/next-cover.webp)
+![Original Next 2.0 cover artwork](docs/assets/hidock-next-hero.png)
 
 ## Custom firmware for HiDock H1E
 
@@ -16,15 +16,21 @@ Screenshots from the current Next desktop development build, using sample data. 
 
 ### Knowledge Library
 
-Browse recordings and review the transcript and results in the same workspace.
+Inspect a recording’s waveform, see when each speaker talks, and follow the timeline alongside the recording.
 
-![Next Knowledge Library with sample recordings and a selected recording’s details](docs/assets/next-library.png)
+![Next audio detail with the waveform, speaker tracks, and recording timeline](docs/assets/next-library.png)
 
 ### Calendar
 
-See when recordings happened and find them alongside meetings.
+See meetings and recordings in a typical workweek, with busy days and open blocks.
 
-![Next Calendar in week view with example recordings across several days](docs/assets/next-calendar.png)
+![Next Calendar showing a sample workweek with varied meeting times and durations](docs/assets/next-calendar.png)
+
+### Processing
+
+See the models available on a paired computer for transcription, speaker diarization, live transcription, and semantic search.
+
+![Next Processing settings showing the models and capabilities of a sample paired computer](docs/assets/next-processing.png)
 
 ### Context Graph
 
