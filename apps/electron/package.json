@@ -1,6 +1,6 @@
 {
   "name": "hidock-next",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "HiDock Next 2.0 — a private, local-first knowledge workspace for recordings and connected information.",
   "main": "./out/main/index.js",
   "author": "HiDock Next contributors",

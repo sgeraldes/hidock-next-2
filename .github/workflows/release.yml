@@ -3,9 +3,17 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - apps/electron/electron-builder.yml
+      - apps/electron/package.json
+      - apps/electron/scripts/after-pack-check-firmware.cjs
+      - apps/electron/scripts/smoke-windows-installer.ps1
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -26,10 +34,16 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Verify release tag matches app version
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $version = (Get-Content apps/electron/package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Release tag must be v$version" }
       - name: Reject unreviewed secrets
         shell: bash
         run: |
-          python -m pip install detect-secrets
+          python -m pip install detect-secrets 'cryptography>=42,<51'
           git grep -Il -e . -- . | grep -v '^.secrets.baseline$' | xargs -n 100 detect-secrets-hook --baseline .secrets.baseline
       - name: Install and build shared packages
         # better-sqlite3 13 ships its Node-API binary in the package
@@ -57,6 +71,8 @@ jobs:
         working-directory: apps/electron
         run: npm run typecheck && npm run lint && npm run test:run
       - name: Build Windows installer
+        env:
+          HIDOCK_PUBLIC_PACKAGE: '1'
         working-directory: apps/electron
         run: npm run build:win -- --publish never
       - uses: actions/upload-artifact@v6
@@ -67,8 +83,27 @@ jobs:
             apps/electron/dist/*-setup.exe.blockmap
             apps/electron/dist/latest.yml
           if-no-files-found: error
-  release:
+  smoke:
     needs: build
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        mode: [fresh, upgrade]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: hidock-next-windows
+          path: candidate
+      - name: Install and launch Next
+        shell: pwsh
+        run: ./apps/electron/scripts/smoke-windows-installer.ps1 -Mode ${{ matrix.mode }}
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v7

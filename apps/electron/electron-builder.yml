@@ -35,8 +35,10 @@ files:
   - '!{.eslintignore,.eslintrc.cjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
 extraResources:
-  - from: resources/firmware
-    to: firmware
+  - from: resources
+    to: .
+    filter:
+      - firmware/**
   - from: resources/speaker-linking
     to: speaker-linking
 # Refuse a package whose better-sqlite3 the packed Electron cannot load (25-sep: a Node-built binary shipped).
