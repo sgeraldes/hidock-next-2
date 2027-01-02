@@ -117,6 +117,19 @@ afterAll(() => {
 })
 
 describe('audio profiles on the library', () => {
+  it('uses only existing current evidence in cached-only mode without invoking a decoder', async () => {
+    const id = 'cached-only-preflight'
+    const file_path = seedRecording(id, audio([[138, 20]]))!
+    const record = { id, file_path }
+    const unexpectedDecode = vi.fn(async () => { throw new Error('Unexpected local decoder call') })
+    const opts = { cachedOnly: true, decode: unexpectedDecode }
+    expect(await audioProfileForTranscription(record, opts)).toBeNull()
+    await profileRecording(record, { decode })
+    expect(await audioProfileForTranscription(record, opts)).toMatchObject({ category: 'silent' })
+    writeFileSync(file_path, audio([[165, 25]]))
+    expect(await audioProfileForTranscription(record, opts)).toBeNull()
+    expect(unexpectedDecode).not.toHaveBeenCalled()
+  })
   it('lists every recording with a file and no profile', () => {
     expect(recordingsNeedingProfile().map((r) => r.id).sort()).toEqual(['knocks', 'private', 'short', 'silent', 'talk'])
   })

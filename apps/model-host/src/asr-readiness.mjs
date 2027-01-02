@@ -3,12 +3,43 @@ import { statSync, readdirSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { ASR_MODELS } from './asr.mjs'
-import { ONNX_ASR, PHOTON_ASR, NATIVE_ASR, MOSS_ASR, AUDIO8_ASR } from './asr-catalog.mjs'
+import { ONNX_ASR, PHOTON_ASR, NATIVE_ASR, MOSS_ASR, AUDIO8_ASR, COHERE_V2_ASR, QVAC_ASR } from './asr-catalog.mjs'
 import { hostRoot } from './config.mjs'
 import { fingerprintBytes, fingerprintMatches } from './source-fingerprint.mjs'
 
 /** Invalidate a successful model test when its runtime or worker changes. */
 export function asrRuntimeFingerprint(pythonPath, model, root = hostRoot(), form = 'lf') {
+  if (QVAC_ASR[model]) {
+    const hash = createHash('sha256')
+    const here = dirname(fileURLToPath(import.meta.url))
+    const runtime = join(root, 'runtime', 'asr-qvac')
+    for (const file of [pythonPath, join(here, 'qvac_asr_worker.py'), join(here, 'prepare_qvac_asr.py'),
+      join(here, 'parakeet_worker.py'), join(here, 'nemotron_asr_worker.py'),
+      join(runtime, 'hidock-manifest.json'), join(runtime, 'parakeet.exe')]) {
+      hash.update(fingerprintBytes(file, form))
+    }
+    const checkpoint = statSync(join(root, 'models', 'qvac', QVAC_ASR[model].checkpoint))
+    return hash.update(String(checkpoint.size)).update(String(checkpoint.mtimeMs)).digest('hex')
+  }
+  if (COHERE_V2_ASR[model]) {
+    const hash = createHash('sha256')
+    const here = dirname(fileURLToPath(import.meta.url))
+    const modelDir = join(root, 'models', COHERE_V2_ASR[model].directory)
+    const site = join(root, 'runtime', 'asr-cohere-v2', 'site')
+    const base = join(dirname(pythonPath), 'Lib', 'site-packages')
+    for (const file of [pythonPath, join(here, 'cohere_v2_asr_worker.py'), join(here, 'prepare_cohere_v2_asr.py'),
+      join(here, 'parakeet_worker.py'), join(here, 'asr_worker.py'), join(site, 'transformers', '__init__.py'),
+      join(site, 'transformers', 'models', 'cohere_asr_v2', 'modeling_cohere_asr_v2.py'),
+      join(site, 'transformers', 'models', 'cohere_asr_v2', 'processing_cohere_asr_v2.py'),
+      join(base, 'torch', 'version.py'), join(base, 'torchaudio', 'functional', '_alignment.py'),
+      ...['hidock-manifest.json', 'config.json', 'generation_config.json', 'processor_config.json',
+        'chat_template.jinja', 'special_tokens_map.json', 'tokenizer.json', 'tokenizer_config.json',
+        'alignment_tokenizer/tokenizer.json', 'alignment_tokenizer/tokenizer_config.json']
+        .map(file => join(modelDir, file))]) hash.update(fingerprintBytes(file, form))
+    // Track checkpoint replacement without reading gigabytes on each health request.
+    const weights = statSync(join(modelDir, 'model.safetensors'))
+    return hash.update(String(weights.size)).update(String(weights.mtimeMs)).digest('hex')
+  }
   if (AUDIO8_ASR[model]) {
     const hash = createHash('sha256')
     const here = dirname(fileURLToPath(import.meta.url))

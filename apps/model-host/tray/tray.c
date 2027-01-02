@@ -511,7 +511,9 @@ static void quit(void);
 static int run_asr_preparation(DWORD code) {
   wchar_t powershell[MAX_PATH], cmd[2048];
   GetSystemDirectoryW(powershell, MAX_PATH);
-  const wchar_t *model = code == 85 ? L"Edge0/Audio8-ASR-Infinite" : code == 84 ? L"nvidia/Nemotron-3-Diarization" : code == 83 ? L"OpenMOSS-Team/MOSS-Transcribe-Diarize" : code == 82 ? L"nvidia/nemotron-3.5-asr-streaming-0.6b" : code == 81 ? L"Qwen/Qwen3-ASR-1.7B" : code == 80 ? L"moondream/parakeet-ultra" : code == 79 ? L"Qwen/Qwen3-ASR-0.6B" : code == 78 ? L"nvidia/parakeet-tdt-0.6b-v3" : code == 77 ? L"microsoft/VibeVoice-ASR" : L"CohereLabs/cohere-transcribe-03-2026";
+  const wchar_t *model = code == 90 ? L"CohereLabs/cohere-transcribe-2.0-nano" : code == 89 ? L"CohereLabs/cohere-transcribe-2.0" : code == 85 ? L"Edge0/Audio8-ASR-Infinite" : code == 84 ? L"nvidia/Nemotron-3-Diarization" : code == 83 ? L"OpenMOSS-Team/MOSS-Transcribe-Diarize" : code == 82 ? L"nvidia/nemotron-3.5-asr-streaming-0.6b" : code == 81 ? L"Qwen/Qwen3-ASR-1.7B" : code == 80 ? L"moondream/parakeet-ultra" : code == 79 ? L"Qwen/Qwen3-ASR-0.6B" : code == 78 ? L"nvidia/parakeet-tdt-0.6b-v3" : code == 77 ? L"microsoft/VibeVoice-ASR" : L"CohereLabs/cohere-transcribe-03-2026";
+  if (code == 91) model = L"qvac/TranscribePsy2-0.6B-ggufs";
+  if (code == 92) model = L"qvac/TranscribePsy2-250M-EU-sub-ggufs";
   if (code == 86) {
     swprintf(cmd, 2048, L"\"%ls\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass -File \"%ls\\Prepare-SemanticEmbeddings.ps1\" -ImportedModelDir \"%ls\\models\\nemotron-3-embed-1b\" -HostRoot \"%ls\" -RestartTray", powershell, g_dir, g_root, g_root);
   } else if (code == 87) {
@@ -574,7 +576,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       {
         DWORD code = 0;
         if (g_service && GetExitCodeProcess(g_service, &code) && code == 75 && run_staged_update()) return 0;
-        if ((code >= 76 && code <= 88) && run_asr_preparation(code)) return 0;
+        if ((code >= 76 && code <= 92) && run_asr_preparation(code)) return 0;
       }
       if (g_service_wait) {
         UnregisterWaitEx(g_service_wait, NULL);

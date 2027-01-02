@@ -25,6 +25,7 @@ export class HostState {
   constructor(options = {}) {
     this.state = options.initial || STOPPED
     this.onLeaveReady = options.onLeaveReady || (async () => {})
+    this.admissionPaused = options.admissionPaused || (() => false)
     /** The one heavy job, or null. Small control calls never take this. */
     this.activeJob = null
     /** Why the host is not accepting work, in the user's words. */
@@ -33,12 +34,13 @@ export class HostState {
 
   /** True only when a NEW heavy job may be admitted right now. */
   canAdmit() {
-    return this.state === READY && this.activeJob === null
+    return this.state === READY && this.activeJob === null && !this.admissionPaused()
   }
 
   /** What /health reports. `busy` is derived, never stored. */
   publicState() {
     if (this.state === READY && this.activeJob !== null) return 'busy'
+    if (this.state === READY && this.admissionPaused()) return PAUSED
     return this.state
   }
 

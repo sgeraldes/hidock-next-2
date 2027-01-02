@@ -126,6 +126,8 @@ export async function runDiarization(audio, options) {
               ? { HF_TOKEN: options.hfToken, HUGGINGFACE_HUB_TOKEN: options.hfToken }
               : {}),
             ...threadEnv(options.cpuPercent),
+            ...(options.executionBackend === 'cpu' ? { CUDA_VISIBLE_DEVICES: '-1' } : {}),
+            ...(options.executionBackend === 'cuda' ? { HIDOCK_HOST_REQUIRE_CUDA: '1' } : {}),
             HIDOCK_WORKER_PRIORITY: 'below-normal',
             HIDOCK_WORKER_MEMORY_MB: String(memoryMb),
           },

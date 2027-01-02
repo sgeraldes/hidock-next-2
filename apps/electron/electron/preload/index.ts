@@ -1,5 +1,8 @@
 import type { TimingAssessment, TimingReviewAction, TimingSegment } from '../../src/shared/transcript-timing'
+import type { RemoteAsrModel } from '../../src/shared/asr-models'
 import type { RetranscribeResult } from '../../src/shared/retranscribe'
+import type { RecordingRoutingCheck, RoutingDecision, RoutingPolicy, RoutingRetryReceipt, RoutingRule,
+  RoutingSample } from '../../src/shared/transcription-routing'
 import type { RendererDeletionFeature } from '../../src/shared/deletion-origin'
 import type { RecordingAudioMetadata } from '../../src/shared/audio-header-metadata'
 import type { DeviceAudioStartOptions, DeviceAudioDiagnosticsState, DeviceAudioTrackExport, DeviceRecordingCapabilities } from '../../src/shared/device-audio'
@@ -42,7 +45,7 @@ export type BrainId =
   | 'kiro'
   | 'openai-compatible'
 export type BrainCapability = 'generate' | 'chat' | 'analyzeAudio' | 'embed' | 'agentic'
-export type BrainTask = 'transcribeAnalyze' | 'chat' | 'outputs' | 'handover' | 'embed' | 'suggestions' | 'summary'
+export type BrainTask = 'transcribeAnalyze' | 'chat' | 'outputs' | 'handover' | 'embed' | 'suggestions' | 'summary' | 'graphExtract'
 export interface BrainAuthStatus {
   configured: boolean
   method: 'api-key' | 'cli-login' | 'oauth' | 'none'
@@ -181,6 +184,9 @@ import type { PasteLibraryAPI } from '../../src/shared/paste-to-library'
 import type { SpeakerEngineId, SpeakerSetup } from '../../src/types/speakers'
 import type { VoiceBackfillMeasure, VoiceBackfillStatus } from '../../src/shared/voice-backfill-schedule'
 import type {
+  ModelHostControl,
+  ModelHostControlReport,
+  ModelHostSettingsPatch,
   ModelHostDiagnostics,
   ModelHostHealthReport,
   ModelHostSetupReport,
@@ -520,6 +526,11 @@ export interface ElectronAPI {
     onStopRequested: (callback: () => void) => () => void
   }
   recordings: {
+    getRoutingPolicy: () => Promise<Result<RoutingPolicy>>
+    saveRoutingPolicy: (rules: RoutingRule[]) => Promise<Result<RoutingPolicy>>
+    simulateRouting: (request: { rules: RoutingRule[]; sample: RoutingSample }) => Promise<Result<RoutingDecision>>
+    checkRecordingRouting: (recordingId: string) => Promise<Result<RecordingRoutingCheck>>
+    retryRecordingWithRouting: (request: { recordingId: string; requestId: string }) => Promise<Result<RoutingRetryReceipt>>
     getAll: () => Promise<any[]>
     // Soft-deleted (tombstoned) recordings feeding the Trash UI (spec-005/F17
     // T5). Renderer casts the rows to its DatabaseRecording shape (same as
@@ -685,13 +696,13 @@ export interface ElectronAPI {
     // Meeting-timeline data (v39): windowed sentiment + action/decision markers.
     getTimelineAnalysis: (recordingId: string) => Promise<{
       sentimentSegments: Array<{ startSec: number; endSec: number; score: number }>
-      eventMarkers: Array<{ id: string; kind: 'action' | 'decision'; atSec: number; label: string; refId: string }>
+      eventMarkers: Array<{ id: string; kind: 'action' | 'decision' | 'note'; atSec: number; label: string; refId: string }>
       /** Persisted per-component completion, reconciled to the current transcript content. */
       analysisStatus?: { sentimentAnalyzed: boolean; markersAnalyzed: boolean }
     }>
     analyzeTimeline: (recordingId: string) => Promise<{
       sentimentSegments: Array<{ startSec: number; endSec: number; score: number }>
-      eventMarkers: Array<{ id: string; kind: 'action' | 'decision'; atSec: number; label: string; refId: string }>
+      eventMarkers: Array<{ id: string; kind: 'action' | 'decision' | 'note'; atSec: number; label: string; refId: string }>
       /** Persisted per-component completion, reconciled to the current transcript content. */
       analysisStatus?: { sentimentAnalyzed: boolean; markersAnalyzed: boolean }
       /** Present when part of the analysis failed — structured kind for retry policy. */
@@ -720,6 +731,11 @@ export interface ElectronAPI {
     getTranscriptionEngineAvailability: () => Promise<EngineAvailability[]>
     /** Every engine attempt of one recording, oldest first. */
     getTranscriptionAttempts: (recordingId: string) => Promise<TranscriptionAttemptView[]>
+    listInterruptedRemoteJobs: () => Promise<Result<import('../../src/shared/remote-recovery').InterruptedRemoteJob[]>>
+    recoverInterruptedRemoteJob: (input: { recordingId: string; jobId: string; expectedRevision: number }) =>
+      Promise<Result<import('../../src/shared/remote-recovery').RemoteRecoveryReceipt>>
+    recoverCompletedRemoteJob: (input: { recordingId: string; jobId: string; expectedRevision: number }) =>
+      Promise<Result<import('../../src/shared/remote-recovery').CompletedRemoteRecoveryReceipt>>
     /** Import a receipt for one authenticated, already-completed remote ASR job. This call never creates a job. */
     importCompletedRemoteJobReceipt: (receipt: {
       localRecordingId: string
@@ -731,6 +747,8 @@ export interface ElectronAPI {
       sourceTrackId: string
       sourceChannelIndex: 1
       transformVersion: 'channel-pcm16-16k-v1'
+    } | { kind: 'original-stereo-v1'; localRecordingId: string; expectedRemoteRecordingId: string; base: string;
+      jobId: string; sourceAudioHash: string; sourceBytes: number; model: string; language: string
     }) => Promise<{ success: boolean; recordingId?: string; hostJobId?: string; audioHash?: string; bytes?: number; error?: string }>
   }
 
@@ -900,8 +918,14 @@ export interface ElectronAPI {
    * to diarize here is made in the main process.
    */
   modelHost: {
+    manage: (request?: ModelHostSettingsPatch | { action: ModelHostControl }) =>
+      Promise<{ success: boolean; error?: string; report?: ModelHostControlReport }>
+    grantHfAccess: () => Promise<{ success: boolean; error?: string; setup?: ModelHostSetupReport }>
+    generationProfiles: () => Promise<import('../../src/shared/generation-profiles').GenerationProfilesState>
+    setGenerationProfile: (request: { task: import('../../src/shared/generation-profiles').GenerationTask;
+      binding: import('../../src/shared/generation-profiles').GenerationBinding | null }) => Promise<{ success: boolean }>
     prepareRole: (request: { role: 'semantic' | 'realtime' | 'generation' }) => Promise<{ success: boolean; error?: string }>
-    prepareAsr: (request: { model: 'CohereLabs/cohere-transcribe-03-2026' | 'microsoft/VibeVoice-ASR' | 'nvidia/parakeet-tdt-0.6b-v3' | 'Qwen/Qwen3-ASR-0.6B' | 'moondream/parakeet-ultra' | 'Qwen/Qwen3-ASR-1.7B' | 'nvidia/nemotron-3.5-asr-streaming-0.6b' | 'OpenMOSS-Team/MOSS-Transcribe-Diarize' | 'Edge0/Audio8-ASR-Infinite' }) => Promise<{ success: boolean; error?: string }>
+    prepareAsr: (request: { model: RemoteAsrModel }) => Promise<{ success: boolean; error?: string }>
     testAudio: (draft?: { provider: string }) => Promise<{ success: boolean; error?: string; route?: { provider: string; model: string; execution: string; host?: string; lastValidatedDevice?: string } }>
     telemetry: () => Promise<import('../../src/shared/pipeline-telemetry').PipelineTelemetry>
     /** Ask an address now. GPU and acceleration are absent until this machine is paired. */
@@ -921,11 +945,14 @@ export interface ElectronAPI {
       warning?: string
     }>
     /** The host's logs and whether torch sees CUDA, over the paired connection. */
+    testGeneration: (task: import('../../src/shared/generation-profiles').GenerationTask) =>
+      Promise<{ model: string; durationMs: number }>
+    testStereo: () => Promise<{ success: boolean; error?: string }>
     diagnostics: () => Promise<{ success: boolean; error?: string; diagnostics?: ModelHostDiagnostics }>
     /** Reinstall the CUDA build of torch on the host; it tests the model again after. */
     repair: () => Promise<{ success: boolean; error?: string; setup?: ModelHostSetupReport }>
     /** Send the host a Model Host installer; it installs it by itself. */
-    update: (request: { path: string }) => Promise<{ success: boolean; error?: string }>
+    update: () => Promise<{ success: boolean; error?: string }>
     /**
      * Clef or Clef-Flash on the host, with Jev's /v1/systemone body and answer. 503 with
      * `decide` while the model downloads to the host.
@@ -943,7 +970,7 @@ export interface ElectronAPI {
     }>
     /** The one setting for the gamestation; sent to the host when it answers. */
     setStepAside: (request: { value: ModelHostStepAside }) => Promise<{ success: boolean; sent?: boolean; error?: string }>
-    forget: () => Promise<{ success: boolean }>
+    forget: () => Promise<{ success: boolean; revoked?: boolean }>
   }
 
   /** Voice recognition engine per hardware: detect, recommend, save the choice. */
@@ -1546,6 +1573,7 @@ export interface ElectronAPI {
     getRealtimeSettings: () => Promise<any>
     startRealtime: (options?: DeviceAudioStartOptions) => Promise<any>
     getAudioDiagnostics: () => Promise<DeviceAudioDiagnosticsState>
+    getLiveAudioStatus: () => Promise<import('../../src/shared/live-audio-status').LiveAudioStatus>
     onAudioDiagnostics: (callback: (state: DeviceAudioDiagnosticsState) => void) => () => void
     getRecordingCapabilities: () => Promise<DeviceRecordingCapabilities>
     getFirmwareUpdatePreflight: () => Promise<Omit<FirmwareUpdatePreflight, 'serialNumber'> | null>
@@ -1628,6 +1656,10 @@ export interface ElectronAPI {
   graph: {
     stats: () => Promise<{ success: boolean; data?: { nodes: number; edges: number; nodesByType: Record<string, number> }; error?: string }>
     ingestAll: () => Promise<{ success: boolean; data?: { ingested: number; skipped: number; errors: Array<{ transcriptId: string; error: string }> }; error?: string }>
+    ingestRecording: (recordingId: string) => Promise<
+      | { success: true; data: { ingested: number; skipped: number; missing: number } }
+      | { success: false; error: string }
+    >
     ingestFolder: (folderPath: string) => Promise<{ success: boolean; data?: { ingested: number; skipped: number; errors: Array<{ transcriptId: string; error: string }> }; error?: string }>
     topAttendees: (name: string) => Promise<{ success: boolean; data?: Array<{ person: string; personId: string; meetings: number }>; error?: string }>
     topSkill: (skill: string) => Promise<{ success: boolean; data?: Array<{ person: string; personId: string; weight: number }>; error?: string }>
@@ -1952,6 +1984,11 @@ const electronAPI: ElectronAPI = {
   },
 
   recordings: {
+    getRoutingPolicy: () => callIPC('recordings:getRoutingPolicy'),
+    saveRoutingPolicy: (rules) => callIPC('recordings:saveRoutingPolicy', rules),
+    simulateRouting: (request) => callIPC('recordings:simulateRouting', request),
+    checkRecordingRouting: (recordingId) => callIPC('recordings:checkRecordingRouting', recordingId),
+    retryRecordingWithRouting: (request) => callIPC('recordings:retryRecordingWithRouting', request),
     getAll: () => callIPC('db:get-recordings'),
     getTrash: () => callIPC('recordings:getTrash'),
     getById: (id) => callIPC('db:get-recording', id),
@@ -2006,6 +2043,9 @@ const electronAPI: ElectronAPI = {
     getTranscriptionQueueState: () => callIPC('transcription:queueState'),
     getTranscriptionEngineAvailability: () => callIPC('transcription:engineAvailability'),
     getTranscriptionAttempts: (recordingId: string) => callIPC('transcription:attempts', recordingId),
+    listInterruptedRemoteJobs: () => callIPC('transcription:interrupted-remote'),
+    recoverInterruptedRemoteJob: input => callIPC('transcription:recover-remote', input),
+    recoverCompletedRemoteJob: input => callIPC('transcription:recover-completed-remote', input),
     importCompletedRemoteJobReceipt: (receipt) => callIPC('transcription:importCompletedRemoteJobReceipt', receipt),
   },
 
@@ -2084,6 +2124,10 @@ const electronAPI: ElectronAPI = {
   },
 
   modelHost: {
+    manage: (request) => callIPC('model-host:manage', request),
+    grantHfAccess: () => callIPC('model-host:grant-hf-access'),
+    generationProfiles: () => callIPC('model-host:generation-profiles'),
+    setGenerationProfile: (request) => callIPC('model-host:set-generation-profile', request),
     prepareRole: (request) => callIPC('model-host:prepare-role', request),
     prepareAsr: (request) => callIPC('model-host:prepare-asr', request),
     testAudio: (draft) => ipcRenderer.invoke('model-host:test-audio', draft),
@@ -2092,9 +2136,11 @@ const electronAPI: ElectronAPI = {
     status: () => callIPC('model-host:status'),
     pair: (request) => callIPC('model-host:pair', request),
     setStepAside: (request) => callIPC('model-host:set-step-aside', request),
+    testGeneration: task => callIPC('model-host:test-generation', task),
+    testStereo: () => callIPC('model-host:test-stereo'),
     diagnostics: () => callIPC('model-host:diagnostics'),
     repair: () => callIPC('model-host:repair'),
-    update: (request) => callIPC('model-host:update', request),
+    update: () => callIPC('model-host:update'),
     decide: (request) => callIPC('model-host:decide', request),
     forget: () => callIPC('model-host:forget')
   },
@@ -2506,6 +2552,7 @@ const electronAPI: ElectronAPI = {
     getRealtimeSettings: () => callIPC('jensen:getRealtimeSettings'),
     startRealtime: (options) => callIPC('jensen:startRealtime', options),
     getAudioDiagnostics: () => callIPC('jensen:getAudioDiagnostics'),
+    getLiveAudioStatus: () => callIPC('jensen:getLiveAudioStatus'),
     onAudioDiagnostics: (callback) => {
       const listener = (_event: Electron.IpcRendererEvent, data: DeviceAudioDiagnosticsState) => callback(data)
       ipcRenderer.on('jensen:audio-diagnostics', listener)
@@ -2663,6 +2710,7 @@ const electronAPI: ElectronAPI = {
   graph: {
     stats: () => callIPC('graph:stats'),
     ingestAll: () => callIPC('graph:ingestAll'),
+    ingestRecording: (recordingId: string) => callIPC('graph:ingestRecording', recordingId),
     ingestFolder: (folderPath: string) => callIPC('graph:ingestFolder', folderPath),
     topAttendees: (name: string) => callIPC('graph:topAttendees', name),
     topSkill: (skill: string) => callIPC('graph:topSkill', skill),

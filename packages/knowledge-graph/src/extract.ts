@@ -39,7 +39,19 @@ export interface ExtractionMeta {
   date?: string
 }
 
-function buildPrompt(transcript: string, meta: ExtractionMeta): string {
+export function buildGraphExtractionPrompt(
+  transcript: string, meta: ExtractionMeta, { correctShape = false, invalidField = '' } = {}
+): string {
+  const fieldRules: Record<string, string> = {
+    people: 'People: return names as nonempty strings.',
+    risks: 'Risks: use objects with nonempty text. Omit unknown raised_by.'
+  }
+  const closingRules = correctShape
+    ? `- Correct JSON shape. ${fieldRules[invalidField] ?? 'Use nonempty risk/action text. Omit unknown raised_by and owner.'}`
+    : '- Use empty arrays [] for categories with no data.\n- Return ONLY the JSON object, nothing else.'
+  const personExample = correctShape && invalidField === 'people'
+    ? '"string"'
+    : '{ "name": "string", "skills": ["string"] }'
   return `You are a meeting intelligence assistant. Analyze the following meeting transcript and extract structured information.
 
 Meeting ID: ${meta.meetingId}${meta.title ? `\nTitle: ${meta.title}` : ''}${meta.date ? `\nDate: ${meta.date}` : ''}
@@ -49,7 +61,7 @@ ${transcript}
 
 Return ONLY valid JSON (no markdown, no explanation) in this exact format:
 {
-  "people": [{ "name": "string", "skills": ["string"] }],
+  "people": [${personExample}],
   "topics": ["string"],
   "projects": ["string"],
   "decisions": ["string"],
@@ -59,15 +71,16 @@ Return ONLY valid JSON (no markdown, no explanation) in this exact format:
 }
 
 Rules:
-- people: all persons mentioned (speakers and referenced individuals). Include skills they demonstrated.
+- people: all persons mentioned (speakers and referenced individuals).${
+  correctShape && invalidField === 'people' ? '' : ' Include skills they demonstrated.'
+}
 - topics: main subjects discussed
 - projects: specific project names mentioned
 - decisions: explicit decisions made
 - action_items: tasks assigned, include owner if identifiable
 - risks: risks raised or discussed
 - next_steps: follow-up actions or items
-- Use empty arrays [] for categories with no data.
-- Return ONLY the JSON object, nothing else.`
+${closingRules}`
 }
 
 /** Strip markdown code fences (e.g. \`\`\`json ... \`\`\` or \`\`\` ... \`\`\`) */
@@ -102,7 +115,7 @@ function asObj(val: unknown): Record<string, unknown> | null {
 }
 
 /** Defensively parse LLM output into ExtractionResult */
-function parseExtractionOutput(raw: string): ExtractionResult {
+export function parseGraphExtractionOutput(raw: string): ExtractionResult {
   const cleaned = stripCodeFences(raw)
 
   // Try to extract the first {...} block if there's prose around it
@@ -170,7 +183,48 @@ export async function extractGraphFromTranscript(
   meta: ExtractionMeta,
   llm: LlmExtractor
 ): Promise<ExtractionResult> {
-  const prompt = buildPrompt(transcript, meta)
+  const prompt = buildGraphExtractionPrompt(transcript, meta)
   const raw = await llm(prompt)
-  return parseExtractionOutput(raw)
+  return parseGraphExtractionOutput(raw)
+}
+
+// Match graph-store's label identity so repeated claims in another fragment
+// don't count as a second source. Distinct owners/raisers are distinct claims.
+function labelKey(label: string): string {
+  return label.toLowerCase().trim().replace(/\s+/g, ' ')
+}
+
+function uniqueBy<T>(values: T[], key: (value: T) => string): T[] {
+  const seen = new Set<string>()
+  return values.filter(value => {
+    const id = key(value)
+    if (seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+}
+
+export function mergeGraphExtractionParts(parts: readonly ExtractionResult[]): ExtractionResult {
+  const people = new Map<string, PersonEntity>()
+  for (const part of parts) {
+    for (const { name, skills } of part.people) {
+      const key = labelKey(name)
+      const previous = people.get(key)
+      people.set(key, {
+        name: previous?.name ?? name,
+        skills: uniqueBy([...(previous?.skills ?? []), ...(skills ?? [])], labelKey)
+      })
+    }
+  }
+  return {
+    people: [...people.values()],
+    topics: uniqueBy(parts.flatMap(part => part.topics), labelKey),
+    projects: uniqueBy(parts.flatMap(part => part.projects), labelKey),
+    decisions: uniqueBy(parts.flatMap(part => part.decisions), labelKey),
+    action_items: uniqueBy(parts.flatMap(part => part.action_items),
+      item => JSON.stringify([labelKey(item.text), labelKey(item.owner ?? '')])),
+    risks: uniqueBy(parts.flatMap(part => part.risks),
+      risk => JSON.stringify([labelKey(risk.text), labelKey(risk.raised_by ?? '')])),
+    next_steps: uniqueBy(parts.flatMap(part => part.next_steps), labelKey)
+  }
 }

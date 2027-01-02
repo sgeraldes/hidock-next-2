@@ -104,6 +104,11 @@ export const FEATURES: Record<FeatureId, FeatureDefinition> = {
       // channel at CHANNEL granularity (spec §A.1) so they fail closed when
       // transcription is off — Review-2 [HIGH]: these previously slipped through
       // unclassified and stayed callable with transcription disabled.
+      'recordings:checkRecordingRouting',
+      'recordings:getRoutingPolicy',
+      'recordings:retryRecordingWithRouting',
+      'recordings:saveRoutingPolicy',
+      'recordings:simulateRouting',
       'recordings:reDiarize',
       'recordings:transcribe',
       'recordings:addToQueue',
@@ -721,6 +726,7 @@ export const TEARDOWN_CHANNELS: string[] = [
   'jensen:isP1Device',
   'jensen:getModel',
   'jensen:getAudioDiagnostics',
+  'jensen:getLiveAudioStatus',
   'jensen:getRecordingCapabilities',
   'jensen:getRecordingProfile',
   // --- device-sync / pipeline teardown + observation ---

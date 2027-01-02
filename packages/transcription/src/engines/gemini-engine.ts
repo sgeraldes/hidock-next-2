@@ -17,6 +17,12 @@ import type {
 import { TurnDeduper } from './dedupe-turns.js'
 import { groupWordsIntoLines, planSpeechSpans, sliceWavSpan, speechCoverageShortfall } from './native-speech.js'
 import { NoSpeechDetectedError, TranscriptionCancelledError } from './engine-interface.js'
+import {
+  createValidatedNoWordsProof,
+  isExplicitNoWordsTranscriptJson,
+  probeContextIdentity,
+} from '../probe-contract.js'
+import type { ProbeNoWordsProof, TranscriptionProbeContext } from '../probe-contract.js'
 
 /**
  * ADV43-1 (round-45) — FAIL-CLOSED evaluation of a `shouldGenerate` gate,
@@ -46,6 +52,14 @@ function assertStillEligible(shouldGenerate?: () => boolean): void {
 export function quotaRetrySeconds(error: unknown): number | null {
   const status = (error as { status?: unknown } | null)?.status
   const message = error instanceof Error ? error.message : String(error)
+  // A depleted prepayment balance is a terminal billing refusal, not a rate
+  // limit. Google's response can carry RESOURCE_EXHAUSTED in its JSON status,
+  // so inspect the payment signal before applying the broader quota matcher.
+  const paymentCode = /\b402\s+Payment Required\b|"(?:code|status)"\s*:\s*402\b/i.test(message)
+  const depletedCredits = /prepayment credits?\s+(?:are\s+)?depleted/i.test(message)
+  if (status === 402 || status === '402' || paymentCode || depletedCredits) {
+    return null
+  }
   const isQuota = status === 429 || /^\s*429\b|RESOURCE_EXHAUSTED|rate limit exceeded/i.test(message)
   if (!isQuota) return null
   const asked = retryAfterSeconds(message)
@@ -775,6 +789,28 @@ export function normalizeGeminiTranscriptResponse(text: string): string {
   }
 }
 
+/**
+ * Recognize only the provider's complete schema-constrained empty shape. Plain
+ * `[NO_SPEECH]`, malformed JSON, missing fields, contradictory flags, and
+ * nonempty segments do not prove a negative result.
+ */
+function validatedGeminiNoWordsProof(
+  rawText: string,
+  model: string,
+  schema: ProbeNoWordsProof['schema'],
+  context?: TranscriptionProbeContext
+): ProbeNoWordsProof | undefined {
+  if (!context || context.provider.trim().toLowerCase() !== 'gemini') return undefined
+  if (!isExplicitNoWordsTranscriptJson(rawText)) return undefined
+  return model === context.model ? createValidatedNoWordsProof(context, schema) : undefined
+}
+
+interface InteractionRangeResult {
+  segments: TranscriptSegment[]
+  interactionId: string
+  noWordsProof?: ProbeNoWordsProof
+}
+
 function trailingClock(raw: string): { body: string; seconds: number } | null {
   const match = raw.trim().match(TRAILING_CLOCK_RE)
   if (!match) return null
@@ -1096,8 +1132,16 @@ export class GeminiEngine implements TranscriptionEngine {
    * the recording (Rec14 and Rec16, 27-oct-2026). The checkpoint forgets a
    * refused request, so sending it again is not a second charge.
    */
-  private async response<T>(key: unknown, request: () => Promise<T>, shouldGenerate?: () => boolean): Promise<T> {
-    const identity = JSON.stringify([this.audioHash, this.model, key])
+  private async response<T>(
+    key: unknown,
+    request: () => Promise<T>,
+    shouldGenerate?: () => boolean,
+    probeContext?: TranscriptionProbeContext
+  ): Promise<T> {
+    const requestIdentity = [this.audioHash, this.model, key]
+    const identity = JSON.stringify(probeContext
+      ? [...requestIdentity, probeContextIdentity(probeContext)]
+      : requestIdentity)
     for (let waits = 0; ; waits++) {
       try {
         return await (this.checkpoints ? this.checkpoints.execute(identity, request) : request())
@@ -1353,7 +1397,7 @@ export class GeminiEngine implements TranscriptionEngine {
           }).then((response) => {
             reportUsage(options.onUsage, this.model, (response as unknown as NativeTranscriptionInteraction).usage)
             return response
-          })}, shouldGenerate) as unknown as NativeTranscriptionInteraction
+          })}, shouldGenerate, options.probeContext) as unknown as NativeTranscriptionInteraction
           trace({
             phase: 'provider-transcription',
             status: 'completed',
@@ -1502,9 +1546,10 @@ export class GeminiEngine implements TranscriptionEngine {
     shouldGenerate?: () => boolean,
     repair = false,
     onUsage?: TranscribeOptions['onUsage'],
+    probeContext?: TranscriptionProbeContext,
     signal?: AbortSignal
-  ): Promise<{ segments: TranscriptSegment[]; interactionId: string }> {
-    const splitRange = async (): Promise<{ segments: TranscriptSegment[]; interactionId: string }> => {
+  ): Promise<InteractionRangeResult> {
+    const splitRange = async (): Promise<InteractionRangeResult> => {
       if (!this.allowAudioRetries) throw new Error('Provider response retained: incomplete interval; automatic audio retry disabled')
       if (endSec - startSec <= 60) {
         throw new Error(
@@ -1523,6 +1568,7 @@ export class GeminiEngine implements TranscriptionEngine {
         shouldGenerate,
         false,
         onUsage,
+        probeContext,
         signal
       )
       const right = await this.transcribeInteractionRange(
@@ -1536,9 +1582,14 @@ export class GeminiEngine implements TranscriptionEngine {
         shouldGenerate,
         false,
         onUsage,
+        probeContext,
         signal
       )
-      return { segments: [...left.segments, ...right.segments], interactionId: right.interactionId }
+      return {
+        segments: [...left.segments, ...right.segments],
+        interactionId: right.interactionId,
+        ...(left.noWordsProof && right.noWordsProof ? { noWordsProof: left.noWordsProof } : {}),
+      }
     }
 
     assertStillEligible(shouldGenerate)
@@ -1587,7 +1638,7 @@ Calendar and meeting context are spelling hints only; never invent speech from t
     }).then((response) => {
       reportUsage(onUsage, this.model, (response as unknown as { usage?: unknown }).usage)
       return response
-    })}) as unknown as {
+    })}, shouldGenerate, probeContext) as unknown as {
       id: string
       status: 'in_progress' | 'requires_action' | 'completed' | 'failed' | 'cancelled' | 'incomplete'
       steps?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }>
@@ -1607,7 +1658,17 @@ Calendar and meeting context are spelling hints only; never invent speech from t
       .join('')
     const normalized = normalizeGeminiTranscriptResponse(raw)
     if (/^\[?NO[_ ]SPEECH\]?\.?$/i.test(normalized.trim())) {
-      return { segments: [], interactionId: interaction.id }
+      const noWordsProof = validatedGeminiNoWordsProof(
+        raw,
+        this.model,
+        'gemini-interactions-transcript-v1',
+        probeContext
+      )
+      return {
+        segments: [],
+        interactionId: interaction.id,
+        ...(noWordsProof ? { noWordsProof } : {}),
+      }
     }
 
     const defaultSpeaker = source === 'mic' ? 'you' : 'them'
@@ -1631,6 +1692,7 @@ Calendar and meeting context are spelling hints only; never invent speech from t
           shouldGenerate,
           true,
           onUsage,
+          probeContext,
           signal
         )
       }
@@ -1660,6 +1722,7 @@ Calendar and meeting context are spelling hints only; never invent speech from t
           shouldGenerate,
           true,
           onUsage,
+          probeContext,
           signal
         )
       }
@@ -1685,6 +1748,8 @@ Calendar and meeting context are spelling hints only; never invent speech from t
     const totalRanges = Math.ceil(durationSeconds / GeminiEngine.ROLLING_CHUNK_SECONDS)
     const allSegments: TranscriptSegment[] = []
     const deduper = new TurnDeduper()
+    let everyRangeProvedNoWords = true
+    let noWordsProof: ProbeNoWordsProof | undefined
     let previousInteractionId: string | undefined
     try {
       for (let index = 0; index < totalRanges; index++) {
@@ -1701,8 +1766,11 @@ Calendar and meeting context are spelling hints only; never invent speech from t
           shouldGenerate,
           false,
           options.onUsage,
+          options.probeContext,
           options.signal
         )
+        if (result.noWordsProof) noWordsProof ??= result.noWordsProof
+        else everyRangeProvedNoWords = false
         previousInteractionId = result.interactionId
         // Ranges share one conversation (previousInteractionId), so the model
         // can replay an ENTIRE earlier range. The previous guard compared only
@@ -1725,7 +1793,12 @@ Calendar and meeting context are spelling hints only; never invent speech from t
         // turn a successfully validated transcript into an application failure.
       }
     }
-    if (allSegments.length === 0) throw new NoSpeechDetectedError()
+    if (allSegments.length === 0) {
+      throw new NoSpeechDetectedError(
+        'No intelligible speech was detected in the recording',
+        options.probeContext && everyRangeProvedNoWords ? noWordsProof : undefined
+      )
+    }
     return allSegments
   }
 
@@ -1773,6 +1846,10 @@ Calendar and meeting context are spelling hints only; never invent speech from t
     if (!this.apiKey) {
       throw new Error('Gemini API key not configured')
     }
+
+    // Validate the identity before any provider request can be issued. Probe
+    // context is used only in local checkpoint identity, never in the payload.
+    if (options.probeContext) probeContextIdentity(options.probeContext)
 
     // ADV43-1 (round-45) — fail-closed eligibility gate threaded from the caller.
     // Re-checked synchronously before EVERY concrete provider call below (upload,
@@ -1944,7 +2021,7 @@ Return ONLY the schema-constrained JSON, with no markdown or additional commenta
           rawText: out,
           finishReason,
         }
-      })
+      }, shouldGenerate, options.probeContext)
 
       let response
       // Recheck immediately before the FIRST generation call for this chunk.
@@ -2013,7 +2090,18 @@ IMPORTANT TRANSCRIPT REPAIR: Your previous response had missing/repeated timing 
         throw new Error(`Gemini returned an empty transcription for segment ${index + 1}/${chunks.length}`)
       }
       if (/^\[?NO[_ ]SPEECH\]?\.?$/i.test(res.text.trim())) {
-        throw new NoSpeechDetectedError()
+        const noWordsProof = res.finishReason === 'STOP'
+          ? validatedGeminiNoWordsProof(
+            res.rawText,
+            generationModel,
+            'gemini-generate-content-transcript-v1',
+            options.probeContext
+          )
+          : undefined
+        throw new NoSpeechDetectedError(
+          'No intelligible speech was detected in the recording',
+          noWordsProof
+        )
       }
       // A still-truncated chunk must NOT be silently stored as complete.
       if (res.finishReason === 'MAX_TOKENS') {

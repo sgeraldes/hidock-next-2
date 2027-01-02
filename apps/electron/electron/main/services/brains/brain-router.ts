@@ -85,6 +85,18 @@ export class BrainRouter {
     return DEFAULT_ENABLED.has(id)
   }
 
+  /** Select only the fixed local model or the explicitly bound remote embedding role. */
+  async resolveSearchEmbeddingBrain(execution: 'local' | 'remote'): Promise<AIBrain | null> {
+    const id = execution === 'local' ? 'local-onnx-embed' : 'model-host-embed'
+    const brain = this.registry.get(id)
+    if (!brain?.embed || !this.isEnabled(id)) return null
+    if (execution === 'local') return await this.isUsable(brain, 'embed') ? brain : null
+
+    const config = this.brainsConfig()
+    // The remote adapter verifies this identity against the host before any content upload.
+    return config?.taskRouting?.embed === id && config.modelHostEmbedding?.spaceId ? brain : null
+  }
+
   private async isUsable(brain: AIBrain | null, need: BrainCapability): Promise<boolean> {
     if (!brain) return false
     if (!this.isEnabled(brain.id)) return false

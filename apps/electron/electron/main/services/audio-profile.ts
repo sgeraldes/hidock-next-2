@@ -19,8 +19,15 @@
 
 import { spawn } from 'child_process'
 import { closeSync, fstatSync, openSync, readSync } from 'fs'
+import { open, type FileHandle } from 'fs/promises'
 import bundledFfmpeg from 'ffmpeg-static'
 import { minRecordingSeconds } from './quality-rules'
+import { withAudioPrefixInput } from './audio-decoder-input'
+import {
+  NATIVE_MARKER_TRAILER_MAX_BYTES,
+  parseNativeMarkerTail,
+  validateNativeMarkerTrailerForAudio,
+} from './native-marker-trailer'
 
 /** Rule version: bump when a threshold or category rule changes, so profiles are recomputed. */
 export const AUDIO_PROFILE_VERSION = 1
@@ -99,38 +106,56 @@ const round = (value: number, digits = 2) => Math.round(value * 10 ** digits) / 
  * stream (then it has to be decoded). Accepts a RIFF header in front.
  */
 export function scanDeviceMp3(buf: Buffer): Uint8Array | null {
-  let i = buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' ? 44 : 0
-  const payload = buf.length - i
-  if (payload < 288) return null
-  const gains = new Uint8Array(Math.ceil(payload / 288) + 1)
-  let frames = 0
-  let skipped = 0
-  let deviceShaped = 0
-  while (i + 9 <= buf.length) {
-    const b1 = buf[i + 1]
-    const b2 = buf[i + 2]
-    if (!isDeviceFrameAt(buf, i)) {
-      i++
-      skipped++
-      // Far more junk than frames: not this stream.
-      if (skipped > 4096 && skipped > frames * 64) return null
-      continue
-    }
-    const sideInfo = i + 4 + ((b1 & 1) === 0 ? 2 : 0) // CRC when the protection bit is 0
-    if (sideInfo + 5 > buf.length) break // a frame cut off before its side information
-    // MPEG-2 mono side info: main_data_begin 8, private 1, part2_3_length 12,
-    // big_values 9, then global_gain 8 = bits 30..37.
-    // bits 9..20: after the 8 bits of main_data_begin and the private bit.
-    const part23 = (((buf[sideInfo + 1] << 16) | (buf[sideInfo + 2] << 8) | buf[sideInfo + 3]) >> 11) & 0xfff
-    if (part23 === DEVICE_PART2_3_LENGTH) deviceShaped++
-    gains[frames++] = (((buf[sideInfo + 3] << 8) | buf[sideInfo + 4]) >> 2) & 0xff
-    i += 288 + ((b2 >> 1) & 1)
+  const start = deviceMp3Start(buf)
+  const payload = buf.subarray(start)
+  if (payload.length < DEVICE_FRAME_BYTES) return null
+  const scanner = new DeviceMp3Scanner(payload.length)
+  return scanner.scanBlock(payload) === null ? null : scanner.finish()
+}
+
+function deviceMp3Start(head: Buffer): number {
+  return head.length >= 12 && head.toString('latin1', 0, 4) === 'RIFF' ? 44 : 0
+}
+
+class DeviceMp3Scanner {
+  private readonly gains: Uint8Array
+  private frames = 0
+  private skipped = 0
+  private deviceShaped = 0
+
+  constructor(private readonly payloadBytes: number) {
+    this.gains = new Uint8Array(Math.ceil(payloadBytes / DEVICE_FRAME_BYTES) + 1)
   }
-  // A stream of the device covers its file; a few stray bytes at the end are fine.
-  if (frames === 0 || frames * 288 < payload * 0.9) return null
-  // Same format, another encoder: its gains do not mean what the device's mean.
-  if (deviceShaped < frames * DEVICE_FINGERPRINT_SHARE) return null
-  return gains.subarray(0, frames)
+
+  /** Offset of the next header to check. A split header stays for the next read. */
+  scanBlock(buf: Buffer): number | null {
+    let i = 0
+    while (i + 9 <= buf.length) {
+      const b1 = buf[i + 1]
+      const b2 = buf[i + 2]
+      if (!isDeviceFrameAt(buf, i)) {
+        i++
+        this.skipped++
+        // Far more junk than frames: not this stream.
+        if (this.skipped > 4096 && this.skipped > this.frames * 64) return null
+        continue
+      }
+      const sideInfo = i + 4 + ((b1 & 1) === 0 ? 2 : 0)
+      if (sideInfo + 5 > buf.length) break
+      // MPEG-2 mono: part2_3_length is bits 9..20 and global_gain is bits 30..37.
+      const part23 = (((buf[sideInfo + 1] << 16) | (buf[sideInfo + 2] << 8) | buf[sideInfo + 3]) >> 11) & 0xfff
+      if (part23 === DEVICE_PART2_3_LENGTH) this.deviceShaped++
+      this.gains[this.frames++] = (((buf[sideInfo + 3] << 8) | buf[sideInfo + 4]) >> 2) & 0xff
+      i += DEVICE_FRAME_BYTES + ((b2 >> 1) & 1)
+    }
+    return i
+  }
+
+  finish(): Uint8Array | null {
+    if (!this.frames || this.frames * DEVICE_FRAME_BYTES < this.payloadBytes * 0.9) return null
+    if (this.deviceShaped < this.frames * DEVICE_FINGERPRINT_SHARE) return null
+    return this.gains.subarray(0, this.frames)
+  }
 }
 
 /** A frame header of the device's stream at byte i: MPEG-2 Layer III, 64 kbps, 16 kHz, mono. */
@@ -197,7 +222,7 @@ export function bundledFfmpegPath(): string {
 }
 
 /** Per-frame peak dBFS of any audio file, decoded by ffmpeg at 16 kHz mono in frame-sized blocks. */
-export function decodeFrameLevels(filePath: string, ffmpegPath = bundledFfmpegPath()): Promise<Float32Array> {
+function decodeFrameLevelsFromPath(filePath: string, ffmpegPath: string): Promise<Float32Array> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       ffmpegPath,
@@ -233,6 +258,11 @@ export function decodeFrameLevels(filePath: string, ffmpegPath = bundledFfmpegPa
       else resolve(Float32Array.from(levels))
     })
   })
+}
+
+/** Decode from a seekable prefix when the file has a validated native marker trailer. */
+export function decodeFrameLevels(filePath: string, ffmpegPath = bundledFfmpegPath()): Promise<Float32Array> {
+  return withAudioPrefixInput(filePath, (input) => decodeFrameLevelsFromPath(input, ffmpegPath))
 }
 
 /** Stretches of sound: loud frames joined over short pauses, blips dropped, padded. */
@@ -376,7 +406,71 @@ export async function profileAudioFile(
   filePath: string,
   decode: (path: string) => Promise<Float32Array> = decodeFrameLevels
 ): Promise<AudioProfile> {
-  const gains = scanDeviceMp3(buf)
+  const tail = buf.subarray(Math.max(0, buf.length - NATIVE_MARKER_TRAILER_MAX_BYTES))
+  const trailer = parseNativeMarkerTail(tail, buf.length)
+  validateNativeMarkerTrailerForAudio(trailer, buf.subarray(0, Math.min(buf.length, 12)))
+  const audioBytes = trailer.present ? buf.subarray(0, trailer.audioPrefixBytes) : buf
+  return profileFromScannedGains(scanDeviceMp3(audioBytes), filePath, decode)
+}
+
+const PROFILE_READ_BYTES = 64 * 1024
+
+async function readProfileBlock(file: FileHandle, buffer: Buffer, offset: number): Promise<void> {
+  let received = 0
+  while (received < buffer.length) {
+    const { bytesRead } = await file.read(buffer, received, buffer.length - received, offset + received)
+    if (!bytesRead) throw new Error('Audio file ended during profiling')
+    received += bytesRead
+  }
+}
+
+async function scanDeviceMp3File(filePath: string, signal?: AbortSignal): Promise<Uint8Array | null> {
+  const file = await open(filePath, 'r')
+  try {
+    const { size } = await file.stat()
+    const head = Buffer.alloc(Math.min(size, 12))
+    const tail = Buffer.alloc(Math.min(size, NATIVE_MARKER_TRAILER_MAX_BYTES))
+    await readProfileBlock(file, head, 0)
+    await readProfileBlock(file, tail, size - tail.length)
+    const trailer = parseNativeMarkerTail(tail, size)
+    validateNativeMarkerTrailerForAudio(trailer, head)
+    const audioSize = trailer.present ? trailer.audioPrefixBytes : size
+    let offset = deviceMp3Start(head.subarray(0, audioSize))
+    const payloadBytes = audioSize - offset
+    if (payloadBytes < DEVICE_FRAME_BYTES) return null
+    const scanner = new DeviceMp3Scanner(payloadBytes)
+    const buffer = Buffer.allocUnsafe(Math.min(PROFILE_READ_BYTES, payloadBytes))
+    while (offset < audioSize) {
+      signal?.throwIfAborted()
+      const block = buffer.subarray(0, audioSize - offset)
+      await readProfileBlock(file, block, offset)
+      const consumed = scanner.scanBlock(block)
+      if (consumed === null) return null
+      if (consumed === 0) break
+      offset += consumed
+    }
+    return scanner.finish()
+  } finally {
+    await file.close()
+  }
+}
+
+export async function profileAudioPath(
+  filePath: string,
+  decode: (path: string) => Promise<Float32Array> = decodeFrameLevels,
+  signal?: AbortSignal
+): Promise<AudioProfile> {
+  signal?.throwIfAborted()
+  const gains = await scanDeviceMp3File(filePath, signal)
+  signal?.throwIfAborted()
+  return profileFromScannedGains(gains, filePath, decode)
+}
+
+async function profileFromScannedGains(
+  gains: Uint8Array | null,
+  filePath: string,
+  decode: (path: string) => Promise<Float32Array>
+): Promise<AudioProfile> {
   if (!gains) return profileFromDecodedLevels(await decode(filePath))
   const fast = profileFromGains(gains)
   const hides = fast.category === 'silent' || fast.category === 'noise'

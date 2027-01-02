@@ -1,11 +1,38 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readyAsrModels, asrRuntimeFingerprint } from '../src/asr-readiness.mjs'
+import { QVAC_ASR } from '../src/asr-catalog.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 const model = 'microsoft/VibeVoice-ASR'
 const proof = { testedAt: 'fixture', modelVersion: 'revision', device: 'cuda', fingerprint: 'current' }
 describe('ASR capability readiness', () => {
+  it('invalidates QVAC readiness when its native executable or checkpoint changes', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hidock-qvac-proof-'))
+    const [qvac, entry] = Object.entries(QVAC_ASR)[0]
+    const pythonPath = join(root, 'python.exe')
+    const runtime = join(root, 'runtime', 'asr-qvac')
+    const checkpoint = join(root, 'models', 'qvac', entry.checkpoint)
+    const executable = join(runtime, 'parakeet.exe')
+    try {
+      mkdirSync(runtime, { recursive: true })
+      mkdirSync(dirname(checkpoint), { recursive: true })
+      for (const file of [pythonPath, checkpoint, executable, join(runtime, 'hidock-manifest.json')]) {
+        writeFileSync(file, 'fixture')
+      }
+      const fingerprint = () => asrRuntimeFingerprint(pythonPath, qvac, root)
+      const config = { asrModels: [qvac], asrValidation: { [qvac]: { ...proof, fingerprint: fingerprint() } } }
+      expect(readyAsrModels(config, pythonPath, fingerprint)).toEqual([qvac])
+      writeFileSync(executable, 'updated')
+      expect(readyAsrModels(config, pythonPath, fingerprint)).toEqual([])
+      writeFileSync(executable, 'fixture')
+      writeFileSync(checkpoint, 'different checkpoint size')
+      expect(readyAsrModels(config, pythonPath, fingerprint)).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('invalidates Audio8 proof when its second shard or shard index changes', () => {
     const root = mkdtempSync(join(tmpdir(), 'hidock-audio8-proof-'))
     const put = (path, value = 'fixture') => {

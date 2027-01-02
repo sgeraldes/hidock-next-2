@@ -18,6 +18,13 @@ export interface CheckpointDatabase {
   queryOne: typeof queryOne
 }
 
+export const PROVIDER_CHECKPOINT_PENDING =
+  'Provider checkpoint pending: previous request outcome unknown; explicit new transcription required'
+
+function checkpointRequestKey(key: string): string {
+  return createHash('sha256').update(key).digest('hex')
+}
+
 /**
  * Commit the intent BEFORE calling a paid provider. A lost response is an
  * uncertain charge, never permission to resend. Received responses are replayed
@@ -27,9 +34,16 @@ export function providerCheckpoints(recordingId: string, db: CheckpointDatabase 
   shouldPersist: () => boolean = () => true) {
   db.run(PROVIDER_CHECKPOINT_SCHEMA)
   return {
+    state(key: string): 'pending' | 'received' | undefined {
+      return db.queryOne<{ state: 'pending' | 'received' }>(
+        `SELECT CASE WHEN state = 'received' AND response_json IS NOT NULL THEN 'received' ELSE 'pending' END AS state
+         FROM provider_checkpoints WHERE recording_id = ? AND request_key = ?`,
+        [recordingId, checkpointRequestKey(key)]
+      )?.state
+    },
     async execute<T>(key: string, request: () => Promise<T>): Promise<T> {
       if (!shouldPersist()) throw new Error('Local processing cancelled: recording is no longer eligible')
-      const requestKey = createHash('sha256').update(key).digest('hex')
+      const requestKey = checkpointRequestKey(key)
       const previous = db.queryOne<{ state: string; response_json: string | null }>(
         'SELECT state, response_json FROM provider_checkpoints WHERE recording_id = ? AND request_key = ?',
         [recordingId, requestKey]
@@ -37,7 +51,7 @@ export function providerCheckpoints(recordingId: string, db: CheckpointDatabase 
       if (previous?.state === 'received' && previous.response_json !== null) {
         return JSON.parse(previous.response_json) as T
       }
-      if (previous) throw new Error('Provider checkpoint pending: previous request outcome unknown; explicit new transcription required')
+      if (previous) throw new Error(PROVIDER_CHECKPOINT_PENDING)
       db.run(
         "INSERT INTO provider_checkpoints VALUES (?, ?, 'pending', NULL, ?)",
         [recordingId, requestKey, new Date().toISOString()]

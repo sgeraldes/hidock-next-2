@@ -27,6 +27,55 @@ const seen: Array<[string, string]> = [
 ]
 
 describe('classifyTranscriptionError', () => {
+  it('preserves an explicit retry prohibition from remote messages and wrapped causes', () => {
+    const remote = new Error('Remote worker failed; automatic retry disabled')
+    for (const error of [remote, new Error('outer failure', { cause: remote }), remote.message]) {
+      const classified = classifyTranscriptionError(error)
+      expect(classified.nextEngineMayHelp).toBe(true)
+      expect(classified.sameEngineMayRetry).toBe(false)
+      expect(nextRetry(classified, 1, { ...DEFAULT_RETRY_POLICY, retries: { transient: 3, unknown: 3 } }))
+        .toEqual({ retry: false, waitSeconds: 0 })
+    }
+  })
+  it('does not treat depleted prepaid credits as temporary quota despite RESOURCE_EXHAUSTED', () => {
+    const message = JSON.stringify({ error: { code: 402,
+      message: 'Your prepayment credits are depleted. Please manage your project and billing.',
+      status: 'RESOURCE_EXHAUSTED' } })
+    const classified = classifyTranscriptionError(new Error(message))
+    expect(classified).toMatchObject({ class: 'credentials', nextEngineMayHelp: true })
+    expect(nextRetry(classified, 1)).toEqual({ retry: false, waitSeconds: 0 })
+    expect(nextRetry(classified, 1, { ...DEFAULT_RETRY_POLICY, retries: { credentials: 3, quota: 3 } }))
+      .toEqual({ retry: false, waitSeconds: 0 })
+  })
+
+  it('stops on legacy 404 evidence without replaying or switching engines', () => {
+    const result = classifyTranscriptionError('Remote worker HTTP 404; retained job identity for resume')
+    expect(result).toEqual({ class: 'recording', nextEngineMayHelp: false, sameEngineMayRetry: false })
+  })
+
+  it('still waits for a temporary 429 RESOURCE_EXHAUSTED quota', () => {
+    const classified = classifyTranscriptionError('429 RESOURCE_EXHAUSTED rate limit; retry in 12s')
+    expect(classified.class).toBe('quota')
+    expect(nextRetry(classified, 1)).toEqual({ retry: true, waitSeconds: 14 })
+  })
+  it('does not automatically repeat an inconclusive probe, including wrapped causes', () => {
+    const probe = Object.assign(new Error('fetch failed'), { automaticRetryAllowed: false })
+    for (const error of [probe, new Error('probe failed', { cause: probe })]) {
+      const classified = classifyTranscriptionError(error)
+      expect(classified.nextEngineMayHelp).toBe(true)
+      expect(nextRetry(classified, 1, {
+        ...DEFAULT_RETRY_POLICY, retries: { transient: 3, unknown: 3 },
+      })).toEqual({ retry: false, waitSeconds: 0 })
+    }
+  })
+
+  it('handles cyclic causes and preserves ordinary configured retries', () => {
+    const error = new Error('unknown failure') as Error & { cause?: unknown }
+    error.cause = error
+    expect(nextRetry(classifyTranscriptionError(error), 1, {
+      ...DEFAULT_RETRY_POLICY, retries: { unknown: 3 },
+    }).retry).toBe(true)
+  })
   it.each(seen)('%s', (message, expected) => {
     expect(classifyTranscriptionError(new Error(message)).class).toBe(expected)
   })

@@ -21,13 +21,13 @@
  */
 
 import { existsSync, mkdirSync, statSync } from 'fs'
-import { readFile, writeFile } from 'fs/promises'
+import { rename, unlink, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { getRowsModified, queryAll, queryOne, refreshTranscriptIntegrityForRecording, run } from './database'
 import { getCachePath } from './file-storage'
 import {
   AUDIO_PROFILE_VERSION,
-  profileAudioFile,
+  profileAudioPath,
   type AudioCategory,
   type AudioProfile,
 } from './audio-profile'
@@ -57,6 +57,110 @@ export function envelopePath(recordingId: string): string {
 
 export function getAudioProfile(recordingId: string): AudioProfileRow | null {
   return queryOne<AudioProfileRow>('SELECT * FROM audio_profiles WHERE recording_id = ?', [recordingId]) ?? null
+}
+
+interface ProfileFileSnapshot {
+  size: number
+  mtimeMs: number
+  identity: string
+}
+
+function profileFileSnapshot(filePath: string): ProfileFileSnapshot {
+  const stat = statSync(filePath, { bigint: true })
+  return {
+    size: Number(stat.size),
+    mtimeMs: Number(stat.mtimeNs) / 1_000_000,
+    // `size` and rounded mtime alone can identify a replaced file as current.
+    // Keep the filesystem identity and nanosecond change times as well.
+    identity: JSON.stringify({
+      path: filePath,
+      device: stat.dev.toString(),
+      inode: stat.ino.toString(),
+      size: stat.size.toString(),
+      mtimeNs: stat.mtimeNs.toString(),
+      ctimeNs: stat.ctimeNs.toString(),
+      birthtimeNs: stat.birthtimeNs.toString(),
+    }),
+  }
+}
+
+function profileTempPath(path: string): string {
+  return `${path}.${process.pid}.${++profileTempSequence}.tmp`
+}
+
+let profileTempSequence = 0
+const profileFlights = new Map<string, Promise<ProfileOutcome>>()
+const latestObservedIdentity = new Map<string, string>()
+const observedProfileIdentity = new Map<string, string>()
+const profileWriteTails = new Map<string, Promise<void>>()
+const invalidProfileIdentity = '\0invalid'
+const decoderIds = new WeakMap<NonNullable<{ decode?: (path: string) => Promise<Float32Array> }['decode']>, number>()
+let nextDecoderId = 1
+const profileOutcomeFiles = new WeakMap<ProfileOutcome, { path: string; identity: string }>()
+
+function decoderIdentity(decode?: (path: string) => Promise<Float32Array>): string {
+  if (!decode) return 'default'
+  let id = decoderIds.get(decode)
+  if (!id) {
+    id = nextDecoderId++
+    decoderIds.set(decode, id)
+  }
+  return String(id)
+}
+
+function abortIfRequested(signal?: AbortSignal): void {
+  if (!signal?.aborted) return
+  if (signal.reason !== undefined) throw signal.reason
+  const error = new Error('Audio profiling was aborted')
+  error.name = 'AbortError'
+  throw error
+}
+
+function snapshotIsCurrent(recordingId: string, filePath: string, snapshot: ProfileFileSnapshot): boolean {
+  if (latestObservedIdentity.get(recordingId) !== snapshot.identity) return false
+  try {
+    return profileFileSnapshot(filePath).identity === snapshot.identity
+  } catch {
+    return false
+  }
+}
+
+function profileOutcomeIsCurrent(outcome: ProfileOutcome): boolean {
+  const source = profileOutcomeFiles.get(outcome)
+  if (!source || !outcome.profile) return false
+  try {
+    const snapshot = profileFileSnapshot(source.path)
+    return snapshot.identity === source.identity && latestObservedIdentity.get(outcome.recordingId) === source.identity &&
+      observedProfileIdentity.get(outcome.recordingId) === source.identity &&
+      isProfileCurrent(getAudioProfile(outcome.recordingId), snapshot.size, snapshot.mtimeMs)
+  } catch {
+    return false
+  }
+}
+
+async function removeTempFile(path: string): Promise<void> {
+  try { await unlink(path) } catch { /* temp file may already have been renamed or removed */ }
+}
+
+async function invalidateProfileCache(recordingId: string, envelope: string): Promise<void> {
+  observedProfileIdentity.set(recordingId, invalidProfileIdentity)
+  run('DELETE FROM audio_profiles WHERE recording_id = ?', [recordingId])
+  await removeTempFile(envelope)
+}
+
+async function withProfileWriteLock<T>(recordingId: string, work: () => Promise<T>): Promise<T> {
+  const previous = profileWriteTails.get(recordingId) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((resolve) => { release = resolve })
+  const tail = previous.then(() => current)
+  profileWriteTails.set(recordingId, tail)
+  await previous
+  try {
+    return await work()
+  } finally {
+    release()
+    if (profileWriteTails.get(recordingId) === tail) profileWriteTails.delete(recordingId)
+  }
 }
 
 export function isProfileCurrent(row: AudioProfileRow | null, size: number, mtimeMs: number): boolean {
@@ -112,61 +216,157 @@ export interface ProfileOutcome {
   recordingId: string
   profile: AudioProfile | null
   /** Why no profile was computed. */
-  skipped?: 'no-file' | 'current'
+  skipped?: 'no-file' | 'current' | 'changed-file'
   capturesRated: number
 }
 
 /**
  * Profile one recording now (or return early when its profile is current and
- * `force` is not set). Reads the whole file once; a 4-hour recording is about
- * 115 MB and scans in tens of milliseconds.
+ * `force` is not set). Scans the published recording in bounded reads.
  */
 export async function profileRecording(
   recording: { id: string; file_path: string | null },
-  options: { force?: boolean; decode?: (path: string) => Promise<Float32Array> } = {}
+  options: { force?: boolean; decode?: (path: string) => Promise<Float32Array>; signal?: AbortSignal } = {}
 ): Promise<ProfileOutcome> {
+  return profileRecordingAttempt(recording, options, 0)
+}
+
+async function profileRecordingAttempt(
+  recording: { id: string; file_path: string | null },
+  options: { force?: boolean; decode?: (path: string) => Promise<Float32Array>; signal?: AbortSignal },
+  fileChangeRetries: number
+): Promise<ProfileOutcome> {
+  abortIfRequested(options.signal)
   if (!recording.file_path || !existsSync(recording.file_path)) {
     return { recordingId: recording.id, profile: null, skipped: 'no-file', capturesRated: 0 }
   }
-  const stat = statSync(recording.file_path)
-  if (!options.force && isProfileCurrent(getAudioProfile(recording.id), stat.size, stat.mtimeMs)) {
-    return { recordingId: recording.id, profile: null, skipped: 'current', capturesRated: 0 }
+  const snapshot = profileFileSnapshot(recording.file_path)
+  latestObservedIdentity.set(recording.id, snapshot.identity)
+  const currentRow = isProfileCurrent(getAudioProfile(recording.id), snapshot.size, snapshot.mtimeMs)
+  const knownIdentity = observedProfileIdentity.get(recording.id)
+  const identityIsCurrent = knownIdentity === undefined || knownIdentity === snapshot.identity
+  if (!options.force && currentRow && identityIsCurrent) {
+    observedProfileIdentity.set(recording.id, snapshot.identity)
+    if (snapshotIsCurrent(recording.id, recording.file_path, snapshot)) {
+      return { recordingId: recording.id, profile: null, skipped: 'current', capturesRated: 0 }
+    }
+    if (fileChangeRetries < 1) return profileRecordingAttempt(recording, options, fileChangeRetries + 1)
+    return { recordingId: recording.id, profile: null, skipped: 'changed-file', capturesRated: 0 }
   }
-  const buf = await readFile(recording.file_path)
-  const profile = await profileAudioFile(buf, recording.file_path, options.decode)
+
+  const flightKey = [recording.id, AUDIO_PROFILE_VERSION, snapshot.identity, decoderIdentity(options.decode)].join('\0')
+  const compute = () => computeProfile(recording, snapshot, options)
+  let outcome: ProfileOutcome
+  if (options.signal) {
+    // A consumer-owned signal must never abort work another consumer is awaiting.
+    outcome = await compute()
+  } else {
+    const currentFlight = profileFlights.get(flightKey)
+    if (currentFlight) {
+      outcome = await currentFlight
+    } else {
+      const flight = Promise.resolve().then(compute).finally(() => {
+        if (profileFlights.get(flightKey) === flight) profileFlights.delete(flightKey)
+      })
+      profileFlights.set(flightKey, flight)
+      outcome = await flight
+    }
+  }
+
+  if (outcome.skipped === 'changed-file' && fileChangeRetries < 1) {
+    abortIfRequested(options.signal)
+    return profileRecordingAttempt(recording, options, fileChangeRetries + 1)
+  }
+  return outcome
+}
+
+async function computeProfile(
+  recording: { id: string; file_path: string | null },
+  snapshot: ProfileFileSnapshot,
+  options: { force?: boolean; decode?: (path: string) => Promise<Float32Array>; signal?: AbortSignal }
+): Promise<ProfileOutcome> {
+  const filePath = recording.file_path
+  if (!filePath) return { recordingId: recording.id, profile: null, skipped: 'no-file', capturesRated: 0 }
+  abortIfRequested(options.signal)
+  const changed = (): ProfileOutcome => ({ recordingId: recording.id, profile: null, skipped: 'changed-file', capturesRated: 0 })
+  const profile = await profileAudioPath(filePath, options.decode, options.signal)
+  abortIfRequested(options.signal)
+  if (!snapshotIsCurrent(recording.id, filePath, snapshot)) return changed()
 
   const dir = join(getCachePath(), 'audio-envelope')
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-  await writeFile(envelopePath(recording.id), profile.envelope)
+  const envelope = envelopePath(recording.id)
+  const tempEnvelope = profileTempPath(envelope)
+  try {
+    const committed = await withProfileWriteLock(recording.id, async () => {
+      if (!snapshotIsCurrent(recording.id, filePath, snapshot)) return false
+      await writeFile(tempEnvelope, profile.envelope)
+      abortIfRequested(options.signal)
+      if (!snapshotIsCurrent(recording.id, filePath, snapshot)) return false
+      let profileWriteAttempted = false
+      try {
+        profileWriteAttempted = true
+        run(
+          `INSERT INTO audio_profiles (recording_id, version, method, file_size, file_mtime_ms, duration_seconds,
+              sound_seconds, sound_share, longest_sound_seconds, median_level, spike_count, category, ranges_json, computed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(recording_id) DO UPDATE SET
+              version = excluded.version, method = excluded.method, file_size = excluded.file_size,
+              file_mtime_ms = excluded.file_mtime_ms, duration_seconds = excluded.duration_seconds,
+              sound_seconds = excluded.sound_seconds, sound_share = excluded.sound_share,
+              longest_sound_seconds = excluded.longest_sound_seconds, median_level = excluded.median_level,
+              spike_count = excluded.spike_count, category = excluded.category, ranges_json = excluded.ranges_json,
+              computed_at = excluded.computed_at`,
+          [
+            recording.id,
+            profile.version,
+            profile.method,
+            snapshot.size,
+            Math.round(snapshot.mtimeMs),
+            profile.durationSeconds,
+            profile.soundSeconds,
+            profile.soundShare,
+            profile.longestSoundSeconds,
+            profile.medianLevel,
+            profile.spikeCount,
+            profile.category,
+            JSON.stringify(profile.ranges),
+            new Date().toISOString(),
+          ]
+        )
+        // Once the row write starts, finish the envelope commit even if the
+        // caller aborts. The row and envelope must either agree or be removed.
+        observedProfileIdentity.set(recording.id, snapshot.identity)
+        if (!snapshotIsCurrent(recording.id, filePath, snapshot)) {
+          await invalidateProfileCache(recording.id, envelope)
+          return false
+        }
+        await rename(tempEnvelope, envelope)
+        if (!snapshotIsCurrent(recording.id, filePath, snapshot)) {
+          await invalidateProfileCache(recording.id, envelope)
+          return false
+        }
+        return true
+      } catch (error) {
+        if (profileWriteAttempted) {
+          try {
+            await invalidateProfileCache(recording.id, envelope)
+          } catch (invalidateError) {
+            console.error(
+              `[AudioProfile] ${recording.id}: could not invalidate partial profile: ` +
+                `${invalidateError instanceof Error ? invalidateError.message : invalidateError}`
+            )
+          }
+        }
+        throw error
+      }
+    })
+    if (!committed) return changed()
+    observedProfileIdentity.set(recording.id, snapshot.identity)
+  } finally {
+    await removeTempFile(tempEnvelope)
+  }
 
-  run(
-    `INSERT INTO audio_profiles (recording_id, version, method, file_size, file_mtime_ms, duration_seconds,
-        sound_seconds, sound_share, longest_sound_seconds, median_level, spike_count, category, ranges_json, computed_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(recording_id) DO UPDATE SET
-        version = excluded.version, method = excluded.method, file_size = excluded.file_size,
-        file_mtime_ms = excluded.file_mtime_ms, duration_seconds = excluded.duration_seconds,
-        sound_seconds = excluded.sound_seconds, sound_share = excluded.sound_share,
-        longest_sound_seconds = excluded.longest_sound_seconds, median_level = excluded.median_level,
-        spike_count = excluded.spike_count, category = excluded.category, ranges_json = excluded.ranges_json,
-        computed_at = excluded.computed_at`,
-    [
-      recording.id,
-      profile.version,
-      profile.method,
-      stat.size,
-      Math.round(stat.mtimeMs),
-      profile.durationSeconds,
-      profile.soundSeconds,
-      profile.soundShare,
-      profile.longestSoundSeconds,
-      profile.medianLevel,
-      profile.spikeCount,
-      profile.category,
-      JSON.stringify(profile.ranges),
-      new Date().toISOString(),
-    ]
-  )
   const capturesRated = applyAudioValueVerdict(recording.id, profile.category)
   // The transcript is judged against this audio too (text over noise, more
   // words than the sound holds), so a new profile checks it again.
@@ -176,7 +376,10 @@ export async function profileRecording(
   } catch (error) {
     console.warn(`[AudioProfile] ${recording.id}: transcript check failed: ${error instanceof Error ? error.message : error}`)
   }
-  return { recordingId: recording.id, profile, capturesRated }
+  const outcome = { recordingId: recording.id, profile, capturesRated }
+  observedProfileIdentity.set(recording.id, snapshot.identity)
+  profileOutcomeFiles.set(outcome, { path: filePath, identity: snapshot.identity })
+  return outcome
 }
 
 export interface BackfillProgress {
@@ -235,6 +438,26 @@ async function announce(progress: Pick<BackfillProgress, 'profiled' | 'byCategor
   }
 }
 
+const profileAnnouncements = new WeakMap<ProfileOutcome, Promise<void>>()
+
+async function announceProfileOutcomes(outcomes: ProfileOutcome[]): Promise<void> {
+  const existing = outcomes.map((outcome) => profileAnnouncements.get(outcome)).filter((promise): promise is Promise<void> => !!promise)
+  const fresh = outcomes.filter((outcome) => outcome.profile && profileOutcomeIsCurrent(outcome) && !profileAnnouncements.has(outcome))
+  if (fresh.length === 0) {
+    await Promise.all(existing)
+    return
+  }
+  const byCategory = { too_short: 0, silent: 0, noise: 0, speech: 0 } as Record<AudioCategory, number>
+  let capturesRated = 0
+  for (const outcome of fresh) {
+    if (outcome.profile) byCategory[outcome.profile.category]++
+    capturesRated += outcome.capturesRated
+  }
+  const announcement = announce({ profiled: fresh.length, byCategory, capturesRated })
+  for (const outcome of fresh) profileAnnouncements.set(outcome, announcement)
+  await Promise.all([...existing, announcement])
+}
+
 /** A recording that just arrived: profile it now (unless current) and announce it. Never throws. */
 export async function profileNewRecording(recordingId: string): Promise<void> {
   try {
@@ -245,9 +468,7 @@ export async function profileNewRecording(recordingId: string): Promise<void> {
     if (!recording) return
     const outcome = await profileRecording(recording)
     if (!outcome.profile) return
-    const byCategory = { too_short: 0, silent: 0, noise: 0, speech: 0 } as Record<AudioCategory, number>
-    byCategory[outcome.profile.category] = 1
-    await announce({ profiled: 1, byCategory, capturesRated: outcome.capturesRated })
+    await announceProfileOutcomes([outcome])
   } catch (error) {
     console.warn(`[AudioProfile] ${recordingId}: ${error instanceof Error ? error.message : error}`)
   }
@@ -261,15 +482,23 @@ export async function profileNewRecording(recordingId: string): Promise<void> {
  */
 export async function audioProfileForTranscription(
   recording: { id: string; file_path: string | null },
-  options: { decode?: (path: string) => Promise<Float32Array> } = {}
+  options: { decode?: (path: string) => Promise<Float32Array>; signal?: AbortSignal; cachedOnly?: boolean } = {}
 ): Promise<AudioProfileRow | null> {
-  const outcome = await profileRecording(recording, { decode: options.decode })
-  if (outcome.profile) {
-    const byCategory = { too_short: 0, silent: 0, noise: 0, speech: 0 } as Record<AudioCategory, number>
-    byCategory[outcome.profile.category] = 1
-    await announce({ profiled: 1, byCategory, capturesRated: outcome.capturesRated })
+  if (options.cachedOnly) {
+    abortIfRequested(options.signal)
+    if (!recording.file_path || !existsSync(recording.file_path)) return null
+    const snapshot = profileFileSnapshot(recording.file_path)
+    const row = getAudioProfile(recording.id)
+    const observed = observedProfileIdentity.get(recording.id)
+    return isProfileCurrent(row, snapshot.size, snapshot.mtimeMs) &&
+      (observed === undefined || observed === snapshot.identity) &&
+      profileFileSnapshot(recording.file_path).identity === snapshot.identity ? row : null
   }
-  if (outcome.skipped === 'no-file') return null
+  const outcome = await profileRecording(recording, { decode: options.decode, signal: options.signal })
+  if (outcome.profile) {
+    await announceProfileOutcomes([outcome])
+  }
+  if (outcome.skipped === 'no-file' || outcome.skipped === 'changed-file') return null
   return getAudioProfile(recording.id)
 }
 
@@ -282,9 +511,7 @@ export async function profileRecordingNow(recordingId: string): Promise<ProfileO
   if (!recording) throw new Error('No such recording')
   const outcome = await profileRecording(recording, { force: true })
   if (outcome.profile) {
-    const byCategory = { too_short: 0, silent: 0, noise: 0, speech: 0 } as Record<AudioCategory, number>
-    byCategory[outcome.profile.category] = 1
-    await announce({ profiled: 1, byCategory, capturesRated: outcome.capturesRated })
+    await announceProfileOutcomes([outcome])
   }
   return outcome
 }
@@ -312,6 +539,7 @@ export function backfillAudioProfiles(
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
   running = (async () => {
     const todo = recordingsNeedingProfile()
+    const profiledOutcomes: ProfileOutcome[] = []
     const progress: BackfillProgress = {
       total: todo.length,
       done: 0,
@@ -326,6 +554,7 @@ export function backfillAudioProfiles(
       try {
         const outcome = await profileRecording(recording, { decode: options.decode })
         if (outcome.profile) {
+          profiledOutcomes.push(outcome)
           progress.profiled++
           progress.byCategory[outcome.profile.category]++
           progress.capturesRated += outcome.capturesRated
@@ -344,7 +573,7 @@ export function backfillAudioProfiles(
         `${silent} silent, ${too_short} too short; ${progress.capturesRated} capture(s) rated no value` +
         (progress.failed ? `; ${progress.failed} failed` : '')
     )
-    await announce(progress)
+    await announceProfileOutcomes(profiledOutcomes)
     return progress
   })().finally(() => {
     running = null

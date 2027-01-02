@@ -18,6 +18,7 @@ import {
   FRAME_SECONDS,
   LOUD_GAIN,
   profileAudioFile,
+  profileAudioPath,
   profileFromGains,
   readDeviceWindow,
   scanDeviceMp3,
@@ -75,6 +76,21 @@ describe('reading the device stream', () => {
     expect(scanDeviceMp3(stream([[LOUD, 1]], { crc: true }))![0]).toBe(LOUD)
   })
 
+  it('keeps exact gains when a CRC header crosses a file read boundary', async () => {
+    const lead = Buffer.concat(Array.from({ length: 227 }, () => frame(QUIET, true)))
+    const audio = Buffer.concat([Buffer.alloc(151), lead, stream([[LOUD, 20]], { crc: true })])
+    const directory = mkdtempSync(join(tmpdir(), 'hidock-profile-boundary-'))
+    const file = join(directory, 'recording.mp3')
+    try {
+      writeFileSync(file, audio)
+      const decode = vi.fn(async () => new Float32Array(0))
+      expect(await profileAudioPath(file, decode)).toEqual(await profileAudioFile(audio, file, decode))
+      expect(decode).not.toHaveBeenCalled()
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('says "not this stream" for anything else, so it gets decoded', () => {
     expect(scanDeviceMp3(Buffer.alloc(100_000, 0x11))).toBeNull()
     expect(scanDeviceMp3(Buffer.alloc(10))).toBeNull()
@@ -83,6 +99,38 @@ describe('reading the device stream', () => {
   it('knows the real length from the frames, not from a header', () => {
     // The old headers claim 4 times the real byte rate: a 40 s file "is" 10 s.
     expect(profileFromGains(gainsOf([[LOUD, 40]])).durationSeconds).toBeCloseTo(40, 0)
+  })
+
+  it('does not count valid native marker-table bytes as device MP3 frames', async () => {
+    const audio = stream([[LOUD, 20]])
+    const trailer = Buffer.alloc(12 + 100 * 4)
+    trailer.write('HiDockVM', 0, 'ascii')
+    trailer.writeUInt32LE(100, 8)
+    // Timestamp bytes are arbitrary uint32 values. A fake MP3 frame here proves
+    // the profiler stops at the verified audio prefix instead of scanning EOF.
+    frame(LOUD).copy(trailer, 12)
+
+    const input = Buffer.concat([audio, trailer])
+    const plain = await profileAudioFile(audio, 'rec.wav')
+    const marked = await profileAudioFile(input, 'rec.wav')
+    expect(marked.durationSeconds).toBe(plain.durationSeconds)
+    expect(Array.from(marked.envelope)).toEqual(Array.from(plain.envelope))
+    const directory = mkdtempSync(join(tmpdir(), 'hidock-profile-marker-'))
+    try {
+      const file = join(directory, 'rec.wav')
+      writeFileSync(file, input)
+      expect(await profileAudioPath(file)).toEqual(marked)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed on malformed native marker bytes instead of assigning a profile', async () => {
+    const malformed = Buffer.alloc(12)
+    malformed.write('HiDockVM', 0, 'ascii')
+    malformed.writeUInt32LE(1, 8)
+    await expect(profileAudioFile(Buffer.concat([stream([[LOUD, 20]]), malformed]), 'rec.wav'))
+      .rejects.toThrow('Malformed or ambiguous HiDockVM trailer')
   })
 })
 

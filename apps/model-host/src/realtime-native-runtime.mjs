@@ -42,7 +42,7 @@ export function recordSupervisorEvent(diagnostics, event) {
 
 /** Factory has trusted installation paths only; never accepts executable/model paths over the wire. */
 export function nativeRealtimeRuntime({ pythonPath, workerPath, root }) {
-  return async ({ signal, onMessage }) => {
+  return async ({ signal, onMessage, cpuPercent = 50 }) => {
     if (process.platform !== 'win32') throw Error('Native realtime requires Windows Job enforcement')
     const mb = Math.floor(Math.min(8 * 1024, totalmem() / 1048576 * .25, freemem() / 1048576 * .5))
     if (mb < 4096) throw Error('Insufficient available memory for native realtime')
@@ -57,7 +57,7 @@ export function nativeRealtimeRuntime({ pythonPath, workerPath, root }) {
       '--policy', join(dirname(workerPath), 'resource_policy.py'), '--exe', exe, '--model', model, '--port', String(port)],
       { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env,
         PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1',
-        HIDOCK_DIARIZATION_THREADS: String(Math.max(1, Math.floor(cpus().length / 2))),
+        HIDOCK_DIARIZATION_THREADS: String(Math.max(1, Math.floor(cpus().length * Math.max(1, Math.min(50, cpuPercent)) / 100))),
         HIDOCK_WORKER_MEMORY_MB: String(mb), HIDOCK_WORKER_PRIORITY: 'below-normal' } })
     const diagnostics = { observedDevice: null, device: null, evidenceSource: null, cleanShutdown: false,
       lifecycleError: null, requestedDeviceLabel: null, childExitCode: null,

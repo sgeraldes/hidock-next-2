@@ -4,6 +4,10 @@
 
 import { ipcMain } from 'electron'
 import { getRAGService } from '../services/rag'
+import { hasEligibleKeywordSources, mergeTranscriptRetrieval, searchTranscriptKeywords } from '../services/rag-search-retrieval'
+import { getConfig } from '../services/config'
+import { SearchEmbeddingIndexError } from '../services/search-embedding-policy'
+import { readProcessingTaskSettings } from '../../../src/shared/processing-task-settings'
 import { getVectorStore } from '../services/vector-store'
 import { getChatLLMService } from '../services/chat-llm'
 import { getEmbeddingsService } from '../services/embeddings'
@@ -73,14 +77,17 @@ export function registerRAGHandlers(): void {
       // making the deletion/value controls visibly dishonest. Route the counts
       // through the SAME fail-closed eligibility boundary search uses; base `ready`
       // on the ELIGIBLE document count (fail-closed ⇒ 0 ⇒ not ready).
+      const { retrieval, execution } = readProcessingTaskSettings(getConfig().processingTasks, 'search')
+      const embeddingIssue = execution && retrieval !== 'keyword' ? await vectorStore.searchEmbeddingIndexIssue() : null
       const docCount = vectorStore.getEligibleDocumentCount()
       const meetingCount = vectorStore.getEligibleMeetingCount()
       // PROVIDER PARTITIONS — the badge must show what retrieval can ACTUALLY
       // search: the active provider's partition, not the whole corpus. After
       // a provider switch this is 0 until the reindex fills it — honest "not
       // ready" instead of a green badge over an unservable partition.
-      const embedProvider = await getEmbeddingsService().activeProviderId()
-      const embedDocumentCount = embedProvider ? vectorStore.getEligibleDocumentCount(embedProvider) : 0
+      const keywordAvailable = (retrieval === 'keyword' || retrieval === 'hybrid') && hasEligibleKeywordSources()
+      const embedProvider = retrieval === 'keyword' ? null : await getEmbeddingsService().activeProviderId()
+      const embedDocumentCount = !embeddingIssue && embedProvider ? vectorStore.getEligibleDocumentCount(embedProvider) : 0
       const index = getVectorStartupState()
 
       return success({
@@ -89,14 +96,14 @@ export function registerRAGHandlers(): void {
         ollamaAvailable: chatStatus.ollamaAvailable,
         documentCount: docCount,
         meetingCount: meetingCount,
-        ready: chatStatus.backend !== 'none' && embedDocumentCount > 0,
+        ready: chatStatus.backend !== 'none' && (embedDocumentCount > 0 || keywordAvailable),
         embedProvider,
         embedProviderLabel: embedProvider ? (EMBED_PROVIDER_LABELS[embedProvider] ?? embedProvider) : null,
         embedDocumentCount,
         indexState: index.phase,
         indexLoaded: index.loaded,
         indexTotal: index.total,
-        indexError: index.error,
+        indexError: embeddingIssue ?? index.error,
       })
     } catch (err) {
       console.error('rag:status error:', err)
@@ -289,8 +296,22 @@ export function registerRAGHandlers(): void {
   // Search transcripts
   ipcMain.handle(
     'rag:search',
-    async (_event, { query, limit = 5 }: { query: string; limit?: number }) => {
-      const results = await vectorStore.search(query, limit)
+    async (_event, { query, limit }: { query: string; limit?: number }) => {
+      const settings = readProcessingTaskSettings(getConfig().processingTasks, 'search')
+      const topK = limit ?? settings.results ?? 5
+      const semantic = () => settings.reranking === 'off' ? vectorStore.search(query, topK, false)
+        : vectorStore.search(query, topK)
+      let results
+      if (settings.retrieval === 'keyword') results = searchTranscriptKeywords(query, topK)
+      else if (settings.retrieval === 'hybrid') {
+        const keyword = searchTranscriptKeywords(query, topK)
+        // Degrade to eligible keyword hits when the semantic route is down.
+        const vectors = await semantic().catch(error => {
+          if (error instanceof SearchEmbeddingIndexError || !keyword.length) throw error
+          return []
+        })
+        results = mergeTranscriptRetrieval(vectors, keyword, topK)
+      } else results = await semantic()
       return results.map((r) => ({
         // search() hydrates its results; '' only if the row was deleted between
         // the score and the read.

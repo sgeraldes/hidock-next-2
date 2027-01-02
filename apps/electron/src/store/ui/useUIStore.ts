@@ -148,7 +148,7 @@ export const useUIStore = create<UIStore>()(
   },
 
   openOperationsOverlay: () => {
-    set({ operationsOverlayOpen: true })
+    set({ operationsOverlayOpen: true, activityLogExpanded: false })
   },
 
   closeOperationsOverlay: () => {
@@ -156,11 +156,13 @@ export const useUIStore = create<UIStore>()(
   },
 
   toggleActivityLog: () => {
-    set((state) => ({ activityLogExpanded: !state.activityLogExpanded }))
+    set((state) => state.activityLogExpanded
+      ? { activityLogExpanded: false }
+      : { activityLogExpanded: true, operationsOverlayOpen: false })
   },
 
   setActivityLogExpanded: (expanded: boolean) => {
-    set({ activityLogExpanded: expanded })
+    set(expanded ? { activityLogExpanded: true, operationsOverlayOpen: false } : { activityLogExpanded: false })
   },
 
   // Playback actions (called by OperationController)

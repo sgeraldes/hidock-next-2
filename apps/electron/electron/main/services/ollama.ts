@@ -171,6 +171,7 @@ class OllamaService {
     options: {
       temperature?: number
       maxTokens?: number
+      responseSchema?: Record<string, unknown>
       systemPrompt?: string
       signal?: AbortSignal // B-CHAT-005: Support request cancellation
       /** Model for this call. Defaults to the configured chat model. */
@@ -192,6 +193,7 @@ class OllamaService {
           model: options.model ?? this.chatModel,
           messages: fullMessages,
           stream: false,
+          ...(options.responseSchema ? { format: options.responseSchema } : {}),
           options: {
             temperature: options.temperature ?? 0.7,
             num_predict: options.maxTokens ?? 1024

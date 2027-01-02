@@ -69,8 +69,10 @@ function Merge-PreservedConfig {
     $Config['port'] = $port
     $kept.Add('port')
   }
-  $policy = @('cpuPercent', 'model', 'fallbackModel', 'minSpeechSeconds', 'timeoutMs', 'stepAside', 'bindAddress')
-  $proofs = @('asrModels', 'asrValidation', 'diarizationValidation', 'semanticEmbeddingValidation', 'realtimeAsrValidation')
+  $policy = @('cpuPercent', 'model', 'fallbackModel', 'minSpeechSeconds', 'timeoutMs', 'stepAside', 'bindAddress',
+    'executionBackend', 'admissionPaused', 'minCudaFreeMiB', 'temporaryAudio', 'generationBenchmarkRoot')
+  $proofs = @('asrModels', 'asrValidation', 'diarizationValidation', 'semanticEmbeddingValidation', 'realtimeAsrValidation',
+    'realtimeStereoAsrValidation')
   foreach ($name in ($policy + $proofs)) {
     $property = $previous.PSObject.Properties[$name]
     if ($null -ne $property -and $null -ne $property.Value) {
@@ -208,6 +210,32 @@ if ($gpuName) {
       Write-Host '  torch still does not see the GPU. The host works on the CPU, slower; HiDock shows it and can ask for a repair.' -ForegroundColor Yellow
     }
   }
+}
+
+Step 'Voice detection (Silero 6.2, CPU)'
+$SileroDir = Join-Path $ModelsDir 'silero-vad-6.2'
+$SileroPath = Join-Path $SileroDir 'silero.onnx'
+$SileroHash = '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
+try {
+  & $PythonExe -I -c 'import onnxruntime, numpy'
+  if ($LASTEXITCODE -ne 0) {
+    & $PythonExe -m pip install --no-warn-script-location -c $Constraints onnxruntime-directml
+    if ($LASTEXITCODE -ne 0) { throw 'ONNX runtime unavailable' }
+  }
+  if (!(Test-Path $SileroPath) -or (Get-FileHash $SileroPath).Hash -ne $SileroHash) {
+    New-Item -ItemType Directory -Force -Path $SileroDir | Out-Null
+    & $PythonExe -m pip download --no-deps --only-binary=:all: --dest $SileroDir 'silero-vad==6.2.0'
+    if ($LASTEXITCODE -ne 0) { throw 'Silero download failed' }
+    $wheel = Join-Path $SileroDir 'silero_vad-6.2.0-py3-none-any.whl'
+    if ((Get-FileHash $wheel).Hash -ne '8a31f1e58e73cdc20820d842f757e678e0ae1b0ee1cb7b8aa50f20f8fd7f7638') {
+      throw 'Unexpected Silero package'
+    }
+    & $PythonExe -I -c "import sys,zipfile,pathlib; pathlib.Path(sys.argv[2]).write_bytes(zipfile.ZipFile(sys.argv[1]).read('silero_vad/data/silero_vad.onnx'))" $wheel "$SileroPath.tmp"
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$SileroPath.tmp").Hash -ne $SileroHash) { throw 'Unexpected Silero model' }
+    Move-Item "$SileroPath.tmp" $SileroPath -Force
+  }
+} catch {
+  Say "Silero unavailable. Energy detection remains available. $($_.Exception.Message)"
 }
 
 Step 'Decision models runtime (Clef and Clef-Flash)'

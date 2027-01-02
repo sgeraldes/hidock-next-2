@@ -17,6 +17,8 @@ vi.mock('../knowledge-graph-service', () => ({
   getKnowledgeGraphStore: vi.fn(),
   ingestFromDbTranscripts: vi.fn()
 }))
+const { config } = vi.hoisted(() => ({ config: vi.fn() }))
+vi.mock('../config', () => ({ getConfig: config }))
 const busHandlers = new Map<string, Array<(event: unknown) => void>>()
 const mockEmitDomainEvent = vi.fn()
 vi.mock('../event-bus', () => ({
@@ -170,6 +172,7 @@ describe('startGraphSync — graph:ingested emission (post-commit invalidation s
     vi.useFakeTimers()
     mockEmitDomainEvent.mockClear()
     vi.mocked(ingestFromDbTranscripts).mockReset()
+    config.mockReturnValue({})
     startGraphSync() // idempotent; handlers persist across tests
   })
 
@@ -199,6 +202,14 @@ describe('startGraphSync — graph:ingested emission (post-commit invalidation s
     await vi.advanceTimersByTimeAsync(60_000)
 
     expect(ingestFromDbTranscripts).toHaveBeenCalledTimes(1)
+    expect(mockEmitDomainEvent).not.toHaveBeenCalled()
+  })
+
+  it('does not run the pending global sweep after switching to Model Host', async () => {
+    fireTranscriptReady()
+    config.mockReturnValue({ brains: { taskRouting: { graphExtract: 'model-host-generate' } } })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(ingestFromDbTranscripts).not.toHaveBeenCalled()
     expect(mockEmitDomainEvent).not.toHaveBeenCalled()
   })
 

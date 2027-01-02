@@ -5,6 +5,8 @@ import { caps, type HarnessDescriptor } from './descriptor'
 import type { AIBrain, BrainAuthStatus, BrainCapability, BrainMessage, EmbedOptions } from './types'
 
 export const HOST_EMBED_MODEL = 'local/nemotron-3-embed-1b'
+export const HOST_EMBED_BATCH_CHUNKS = 16
+export const HOST_EMBED_BATCH_BYTES = 131072
 export interface RemoteEmbeddingSpace { ready: boolean; spaceId: string; dimensions: number; model: string }
 export function validEmbeddingSpace(space: RemoteEmbeddingSpace | undefined): space is RemoteEmbeddingSpace {
   return !!space && space.ready === true && space.dimensions === 2048 && space.model === HOST_EMBED_MODEL
@@ -18,10 +20,10 @@ function connection() {
   return { base: url.href.replace(/\/+$/, ''), token: cfg.modelHostToken }
 }
 /** Authenticated metadata only; no user text is sent by selection or availability checks. */
-export async function readRemoteEmbeddingSpace(): Promise<RemoteEmbeddingSpace> {
+export async function readRemoteEmbeddingSpace(signal?: AbortSignal): Promise<RemoteEmbeddingSpace> {
   const { base, token } = connection()
   const response = await modelHostFetch(`${base}/v1/capabilities`, {
-    headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000)
+    headers: { authorization: `Bearer ${token}` }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000)
   })
   if (!response.ok) throw new Error(`Remote semantic capability unavailable (${response.status})`)
   const capability = await response.json()
@@ -51,7 +53,7 @@ export class ModelHostEmbedBrain implements AIBrain {
   async embed(texts: string[], opts: EmbedOptions = {}): Promise<(number[] | null)[]> {
     if (!texts.length) return []
     const aborted = () => texts.map(() => null)
-    if (!eligibleToGenerate(opts.shouldGenerate)) return aborted()
+    if (opts.signal?.aborted || !eligibleToGenerate(opts.shouldGenerate)) return aborted()
     const cfg = getConfig().brains
     const expectedSpaceId = cfg.modelHostEmbedding?.spaceId
     if (cfg.taskRouting.embed !== this.id || !cfg.enabled[this.id] || !expectedSpaceId) {
@@ -59,14 +61,14 @@ export class ModelHostEmbedBrain implements AIBrain {
     }
     if (opts.expectedProviderId !== undefined && opts.expectedProviderId !== `model-host-embed:${expectedSpaceId}`) throw new Error('Captured embedding partition does not match bound space')
     const target = connection()
-    const space = await readRemoteEmbeddingSpace()
+    const space = await readRemoteEmbeddingSpace(opts.signal)
     if (space.spaceId !== expectedSpaceId) throw new Error('Remote embedding space changed; request refused before text upload')
     const vectors: number[][] = []
-    for (let start = 0; start < texts.length; start += 16) {
-      const batch = texts.slice(start, start + 16)
+    for (let start = 0; start < texts.length; start += HOST_EMBED_BATCH_CHUNKS) {
+      const batch = texts.slice(start, start + HOST_EMBED_BATCH_CHUNKS)
       if (batch.some(text => typeof text !== 'string' || text.length > 16000)
-          || Buffer.byteLength(JSON.stringify(batch), 'utf8') > 131072) throw new Error('Remote embedding input exceeds bounded batch size')
-      if (!eligibleToGenerate(opts.shouldGenerate)) return aborted()
+          || Buffer.byteLength(JSON.stringify(batch), 'utf8') > HOST_EMBED_BATCH_BYTES) throw new Error('Remote embedding input exceeds bounded batch size')
+      if (opts.signal?.aborted || !eligibleToGenerate(opts.shouldGenerate)) return aborted()
       const current = getConfig().brains
       if (current.modelHostEmbedding?.spaceId !== expectedSpaceId || current.taskRouting.embed !== this.id
           || !current.enabled[this.id] || JSON.stringify(connection()) !== JSON.stringify(target)) {
@@ -74,7 +76,7 @@ export class ModelHostEmbedBrain implements AIBrain {
       }
       const response = await modelHostFetch(`${target.base}/v1/embeddings`, {
         method: 'POST', headers: { authorization: `Bearer ${target.token}`, 'content-type': 'application/json' },
-        signal: AbortSignal.timeout(120000), body: JSON.stringify({ expectedSpaceId, texts: batch, purpose: opts.purpose ?? 'passage' })
+        signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000), body: JSON.stringify({ expectedSpaceId, texts: batch, purpose: opts.purpose ?? 'passage' })
       })
       if (!response.ok) throw new Error(`Remote embedding request failed (${response.status}); no fallback`)
       const result = await response.json()
@@ -84,7 +86,7 @@ export class ModelHostEmbedBrain implements AIBrain {
             || Math.abs(Math.sqrt(v.reduce((sum, x) => sum + x * x, 0)) - 1) > 0.01)) {
         throw new Error('Remote embedding result failed semantic-space/vector validation')
       }
-      if (!eligibleToGenerate(opts.shouldGenerate)) return aborted()
+      if (opts.signal?.aborted || !eligibleToGenerate(opts.shouldGenerate)) return aborted()
       if (getConfig().brains.modelHostEmbedding?.spaceId !== expectedSpaceId || getConfig().brains.taskRouting.embed !== this.id
           || !getConfig().brains.enabled[this.id] || JSON.stringify(connection()) !== JSON.stringify(target)) throw new Error('Remote semantic selection changed during inference')
       vectors.push(...result.vectors)

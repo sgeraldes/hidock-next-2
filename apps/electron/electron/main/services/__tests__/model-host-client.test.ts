@@ -4,6 +4,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import {
   checkModelHost,
+  checkModelHostDetailed,
   pairWithModelHost,
   diarizeOnModelHost,
   ModelHostUnavailableError,
@@ -80,6 +81,75 @@ describe('checkModelHost', () => {
       throw new Error('ECONNREFUSED')
     })
     expect(await checkModelHost({ url: 'https://x:1', token: 't' }, fetchFn as never)).toBe(null)
+  })
+
+  it.each([
+    ['timeout', Object.assign(new Error('secret-bearing message'), { name: 'TimeoutError' }), 'timeout', /timed out/],
+    ['DNS', Object.assign(new Error('secret-bearing message'), { cause: { code: 'ENOTFOUND' } }), 'dns', /ENOTFOUND/],
+    ['connection', Object.assign(new Error('secret-bearing message'), { cause: { code: 'ECONNREFUSED' } }), 'connection', /ECONNREFUSED/],
+    ['TLS', Object.assign(new Error('secret-bearing message'), { cause: { code: 'ERR_TLS_CERT_ALTNAME_INVALID' } }), 'tls', /TLS certificate/],
+  ] as const)('preserves a sanitized %s cause for availability checks', async (_label, cause, kind, message) => {
+    const fetchFn = vi.fn(async () => { throw cause })
+    const result = await checkModelHostDetailed({ url: 'https://x:1', token: 'private-token' }, fetchFn as never)
+
+    expect(result.health).toBeNull()
+    expect(result.failure).toMatchObject({ kind, message: expect.stringMatching(message) })
+    expect(result.failure?.message).not.toContain('secret')
+    expect(result.failure?.message).not.toContain('private-token')
+    expect(await checkModelHost({ url: 'https://x:1', token: 't' }, fetchFn as never)).toBeNull()
+  })
+
+  it.each([
+    [401, 'http-auth', /Pair this computer again/],
+    [403, 'http-auth', /pairing permissions/],
+    [503, 'http-server', /HTTP 503 server error/],
+  ] as const)('reports HTTP %s distinctly without parsing server text', async (status, kind, message) => {
+    const fetchFn = vi.fn(async () => jsonResponse({ error: 'do not expose this body' }, status))
+    const result = await checkModelHostDetailed({ url: 'https://x:1', token: 't' }, fetchFn as never)
+
+    expect(result.health).toBeNull()
+    expect(result.failure).toMatchObject({ kind, status, message: expect.stringMatching(message) })
+    expect(result.failure?.message).not.toContain('do not expose')
+  })
+
+  it('distinguishes invalid JSON from a JSON health response that violates the protocol', async () => {
+    const invalidJson = vi.fn(async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('private') } }) as unknown as Response)
+    await expect(checkModelHostDetailed({ url: 'https://x:1', token: 't' }, invalidJson as never))
+      .resolves.toMatchObject({ failure: { kind: 'invalid-json', message: /invalid JSON/ } })
+
+    const invalidProtocol = vi.fn(async () => jsonResponse({ capabilities: [] }))
+    await expect(checkModelHostDetailed({ url: 'https://y:1', token: 't' }, invalidProtocol as never))
+      .resolves.toMatchObject({ failure: { kind: 'invalid-response', message: /does not match its protocol/ } })
+  })
+
+  it('does not cache transient health failures, but retains success singleflight and cache behavior', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'hidden' }, 503))
+      .mockResolvedValueOnce(jsonResponse(HEALTHY))
+    const settings = { url: 'https://x:1', token: 't' }
+
+    await expect(checkModelHostDetailed(settings, fetchFn as never))
+      .resolves.toMatchObject({ health: null, failure: { kind: 'http-server' } })
+    await expect(checkModelHostDetailed(settings, fetchFn as never))
+      .resolves.toMatchObject({ health: HEALTHY, failure: null })
+    await checkModelHostDetailed(settings, fetchFn as never)
+
+    expect(fetchFn).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears an older success when an explicit refresh fails, so the failure is retried', async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(HEALTHY))
+      .mockResolvedValueOnce(jsonResponse({ error: 'hidden' }, 503))
+      .mockResolvedValueOnce(jsonResponse(HEALTHY))
+    const settings = { url: 'https://x:1', token: 't' }
+
+    await expect(checkModelHostDetailed(settings, fetchFn as never)).resolves.toMatchObject({ health: HEALTHY })
+    await expect(checkModelHostDetailed(settings, fetchFn as never, { forceRefresh: true }))
+      .resolves.toMatchObject({ health: null, failure: { kind: 'http-server' } })
+    await expect(checkModelHostDetailed(settings, fetchFn as never)).resolves.toMatchObject({ health: HEALTHY })
+
+    expect(fetchFn).toHaveBeenCalledTimes(3)
   })
 
   it('is null for an answer that is not a host', async () => {
@@ -362,7 +432,7 @@ describe('diarizeOnModelHost', () => {
     })
   }
 
-  it('caches an unavailable health answer across a recording backlog', async () => {
+  it('does not cache a transient unavailable health answer across a recording backlog', async () => {
     const fetchFn = vi.fn(async (url: string) =>
       String(url).endsWith('/health') ? jsonResponse({}, 503) : jsonResponse(RESULT)
     )
@@ -375,8 +445,7 @@ describe('diarizeOnModelHost', () => {
     }
 
     const healthCalls = calls(fetchFn).filter(([url]) => url.endsWith('/health'))
-    expect(healthCalls.length).toBeLessThan(recordings)
-    expect(healthCalls).toHaveLength(1)
+    expect(healthCalls).toHaveLength(recordings)
   })
 
   it('shares one fresh health answer across a recording backlog', async () => {
@@ -433,10 +502,20 @@ describe('diarizeOnModelHost', () => {
     ).rejects.not.toBeInstanceOf(ModelHostUnavailableError)
   })
 
+  it('does not open an upload when the recording is already ineligible', async () => {
+    const fetchFn = vi.fn(async (_url: string) => jsonResponse(HEALTHY))
+    await expect(diarizeOnModelHost(audioPath, { url: 'https://x:1', token: 't' },
+      { timeoutMs: 5000, shouldContinue: () => false }, fetchFn as never)).rejects.toThrow('before upload')
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+    expect(String(fetchFn.mock.calls[0]?.[0])).toContain('/health')
+  })
+
   it('stops the upload when the recording becomes ineligible', async () => {
     let aborted = false
+    let eligible = true
     const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
       if (String(url).endsWith('/health')) return jsonResponse(HEALTHY)
+      eligible = false
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => {
           aborted = true
@@ -447,7 +526,7 @@ describe('diarizeOnModelHost', () => {
     const promise = diarizeOnModelHost(
       audioPath,
       { url: 'https://x:1', token: 't' },
-      { timeoutMs: 60_000, shouldContinue: () => false },
+      { timeoutMs: 60_000, shouldContinue: () => eligible },
       fetchFn as never
     )
     await expect(promise).rejects.toBeInstanceOf(ModelHostUnavailableError)

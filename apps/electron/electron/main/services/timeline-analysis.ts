@@ -8,7 +8,7 @@
  *  1. sentimentSegments: {startSec,endSec,score:-1..1}[] — a time-windowed
  *     sentiment series across the recording. The transcript is coalesced into
  *     ~fixed-duration windows (from the timestamped speaker turns), then each
- *     window is scored by Gemini (the app's existing analysis provider). Score
+ *     window is scored by the configured summary brain (with Gemini as default). Score
  *     runs -1 (tense / negative / conflict) → +1 (positive / collaborative).
  *
  *  2. eventMarkers: {id,kind:'action'|'decision',atSec,label,refId}[] — the
@@ -28,6 +28,7 @@
  *    so it must NOT statically import transcription.ts (would cycle).
  */
 
+import { readProcessingTaskSettings } from '../../../src/shared/processing-task-settings'
 import { GoogleGenerativeAI } from '@google/generative-ai'
 import { CURRENT_GEMINI_CHAT_MODEL } from './gemini-model-ids'
 import { recordGeminiUsage } from './gemini-usage'
@@ -37,6 +38,7 @@ import { getRecordingById, resolveRecordingId, queryOne, queryAll, run } from '.
 import { isRecordingEligible } from './recording-eligibility'
 import { eligibleToGenerate } from './brains/eligibility'
 import { providerCheckpoints } from './provider-checkpoints'
+import type { BrainId } from './brains/types'
 // device-recording-runtime imports this module too; both sides use the other only inside functions.
 import { applyExistingDeviceMarkerAnalysis } from './device-recording-runtime'
 
@@ -47,7 +49,7 @@ export interface SentimentSegment {
   score: number
 }
 
-export type EventMarkerKind = 'action' | 'decision'
+export type EventMarkerKind = 'action' | 'decision' | 'note'
 
 export interface EventMarker {
   /** Stable marker id (derived from refId so re-runs are idempotent). */
@@ -74,6 +76,17 @@ export interface AnalysisError {
   retryAfterMs?: number
   /** Raw message, for logging/diagnostics only — NOT for classification. */
   message?: string
+}
+
+export type TimelineProviderExecution = 'local' | 'cloud' | 'provider-managed'
+
+/** Provider that actually returned a complete sentiment score set. */
+export interface TimelineProviderInfo {
+  provider: BrainId | 'gemini'
+  /** Null when BrainRouter does not expose the model used by its adapter. */
+  model: string | null
+  version?: string
+  execution: TimelineProviderExecution
 }
 
 /**
@@ -191,7 +204,10 @@ function classifyNode(node: unknown): { kind: AnalysisErrorKind; retryAfterMs?: 
   if (status === 429 || /\b(rate.?limit\w*|too many requests)\b/i.test(message)) {
     return { kind: 'rate-limit', retryAfterMs: retryHintFromMessage(message) }
   }
-  if (/\b(quota|resource.?exhausted|billing)\b/i.test(message)) {
+  if (
+    status === 402 ||
+    /\b(quota|resource.?exhausted|billing|payment required|credits? (?:are )?(?:depleted|exhausted))\b/i.test(message)
+  ) {
     return { kind: 'quota' }
   }
   if (status === 400 || /\binvalid\s+(argument|request|input)\b/i.test(message)) {
@@ -263,6 +279,8 @@ export interface TimelineAnalysisStatus {
 export interface TimelineAnalysis {
   sentimentSegments: SentimentSegment[]
   eventMarkers: EventMarker[]
+  /** Present only when a provider returned complete scores for all windows. */
+  sentimentProvider?: TimelineProviderInfo
   /**
    * Present once an analysis has been persisted for this transcript (absent
    * for never-analyzed rows and legacy bare-array persistence). Flags are
@@ -398,7 +416,7 @@ const ASSIGNEE_MATCH_THRESHOLD = 0.5 // min token overlap of assignee name vs a 
  * Parse the `transcripts.speakers` JSON into normalized turns with numeric
  * start/end in absolute seconds. Tolerates malformed/empty input (returns []).
  */
-export function parseSpeakerTurns(speakersJson: string | null | undefined): SpeakerTurn[] {
+export function parseSpeakerTurns(speakersJson: string | null | undefined, requireTiming = false): SpeakerTurn[] {
   if (!speakersJson) return []
   let raw: unknown
   try {
@@ -415,6 +433,7 @@ export function parseSpeakerTurns(speakersJson: string | null | undefined): Spea
     if (!text) continue
     const start = toFiniteNumber(e.start)
     const end = toFiniteNumber(e.end)
+    if (requireTiming && (start === null || start < 0 || end === null || end <= start)) continue
     turns.push({
       speaker: typeof e.speaker === 'string' ? e.speaker : undefined,
       start: start ?? 0,
@@ -442,7 +461,8 @@ function toFiniteNumber(v: unknown): number | null {
  */
 export function buildSentimentWindows(
   turns: SpeakerTurn[],
-  targetWindowSec: number = DEFAULT_WINDOW_SEC
+  targetWindowSec: number = DEFAULT_WINDOW_SEC,
+  minimumWindowSec = 0
 ): SentimentWindow[] {
   if (turns.length === 0) return []
 
@@ -451,7 +471,8 @@ export function buildSentimentWindows(
   const totalSpan = Math.max(0, last - first)
 
   // Grow the window so we never exceed MAX_WINDOWS.
-  let windowSec = Math.max(1, targetWindowSec)
+  if (totalSpan < minimumWindowSec) return []
+  let windowSec = Math.max(1, targetWindowSec, minimumWindowSec)
   if (totalSpan / windowSec > MAX_WINDOWS) {
     windowSec = Math.ceil(totalSpan / MAX_WINDOWS)
   }
@@ -482,6 +503,13 @@ export function buildSentimentWindows(
     }
   }
   flush()
+  const tail = windows.at(-1)
+  if (tail && windows.length > 1 && tail.endSec - tail.startSec < minimumWindowSec) {
+    windows.pop()
+    const previous = windows.at(-1)!
+    previous.endSec = tail.endSec
+    previous.text += '\n' + tail.text
+  }
 
   return windows
 }
@@ -501,6 +529,7 @@ export type WindowScorer = (
   windows: SentimentWindow[],
   shouldGenerate?: () => boolean,
   recordingId?: string,
+  onProvider?: (provider: TimelineProviderInfo) => void,
   signal?: AbortSignal
 ) => Promise<Map<number, number>>
 
@@ -508,8 +537,11 @@ export interface SentimentOptions {
   recordingId?: string
   signal?: AbortSignal
   targetWindowSec?: number
+  minimumWindowSec?: number
   /** Inject a scorer (tests). Defaults to the Gemini scorer. */
   scoreWindows?: WindowScorer
+  /** Receives provenance only when a provider returned a complete score set. */
+  onProvider?: (provider: TimelineProviderInfo) => void
   /**
    * ADV43-3 (round-45) — MANDATORY fail-closed eligibility gate for the
    * PRODUCTION scorer. analyzeTimeline wires its recording-eligibility check
@@ -535,7 +567,7 @@ export async function deriveSentimentSegments(
   turns: SpeakerTurn[],
   opts: SentimentOptions = {}
 ): Promise<SentimentSegment[]> {
-  const windows = buildSentimentWindows(turns, opts.targetWindowSec)
+  const windows = buildSentimentWindows(turns, opts.targetWindowSec, opts.minimumWindowSec)
   if (windows.length === 0) return []
 
   const scorer = opts.scoreWindows ?? geminiWindowScorer
@@ -543,7 +575,9 @@ export async function deriveSentimentSegments(
   try {
     // ADV43-3 (round-45) — forward the fail-closed gate so the production scorer
     // re-checks eligibility after its setup await, immediately before the Gemini call.
-    scores = await (opts.signal ? scorer(windows, opts.shouldGenerate, opts.recordingId, opts.signal) : scorer(windows, opts.shouldGenerate, opts.recordingId))
+    scores = await (opts.signal
+      ? scorer(windows, opts.shouldGenerate, opts.recordingId, opts.onProvider, opts.signal)
+      : scorer(windows, opts.shouldGenerate, opts.recordingId, opts.onProvider))
   } catch (e) {
     console.warn('[Timeline] sentiment scoring failed:', e instanceof Error ? e.message : e)
     opts.onError?.(e)
@@ -560,63 +594,183 @@ export async function deriveSentimentSegments(
 }
 
 /**
- * The default (production) scorer: one Gemini call over all windows. Returns an
- * empty map when Gemini is not configured, so sentiment is simply omitted rather
- * than failing the whole analysis.
+ * The production scorer follows the summary brain preference. Gemini keeps its
+ * provider checkpoint because a lost response may have been billed; when it is
+ * rejected or unavailable, the BrainRouter can try the configured non-Gemini
+ * brains without retrying Gemini or erasing an unknown checkpoint.
  */
-export const geminiWindowScorer: WindowScorer = async (windows, shouldGenerate, recordingId, signal) => {
+export const geminiWindowScorer: WindowScorer = async (windows, shouldGenerate, recordingId, onProvider, signal) => {
   // Lazy import so this leaf module doesn't pull in config.ts (which touches the
   // Electron `app` at load) — keeps the pure pieces testable under plain node.
   const { getConfig } = await import('./config')
   const config = getConfig()
-  const apiKey = config.transcription.geminiApiKey
-  if (!apiKey) return new Map()
-
-  // ADV43-3 (round-45) — the dynamic import above is an AWAIT between
-  // analyzeTimeline's up-front eligibility check and this provider call. Re-check
-  // the fail-closed gate SYNCHRONOUSLY here — after all awaited setup, immediately
-  // before generateContent — and ABORT (return an empty map ⇒ sentiment omitted,
-  // NO provider call) when the source became ineligible or the check throws.
+  const { getBrainRouter, getBrainRegistry, resolveGeminiApiKey } = await import('./brains')
+  const { brainCooldown, noteBrainFailure } = await import('./brains/brain-cooldown')
+  const router = getBrainRouter()
   if (!eligibleToGenerate(shouldGenerate)) return new Map()
+  const { resolveGenerationTaskSelection } = await import('./generation-task-route')
+  const selection = await resolveGenerationTaskSelection('timeline')
+  if (selection) {
+    const { binding } = selection
+    const brain = getBrainRegistry().get('model-host-generate')
+    if (!brain) throw new Error('Selected managed timeline provider is unavailable')
+    if (!eligibleToGenerate(shouldGenerate)) return new Map()
+    const answer = await withCallRecord({ step: 'timeline', recordingId, route: 'direct:model-host-generate' },
+      () => brain.chat([{ role: 'user', content: buildSentimentPrompt(windows, true) }], {
+        json: true, shouldGenerate, signal, generationSelection: selection,
+      }))
+    if (!eligibleToGenerate(shouldGenerate)) return new Map()
+    const body = JSON.parse(answer ?? 'null') as { scores?: unknown } | null
+    const scores = parseWindowScores(Array.isArray(body?.scores) ? JSON.stringify(body.scores) : '')
+    if (!hasCompleteWindowScores(scores, windows)) {
+      throw new Error('Managed generation returned incomplete timeline sentiment scores')
+    }
+    onProvider?.({ provider: 'model-host-generate', model: binding.model,
+      version: binding.modelVersion, execution: 'provider-managed' })
+    return scores
+  }
+  const summaryRoute = config.brains?.taskRouting?.summary
+  const preferredBrain = summaryRoute ?? config.brains?.defaultBrain ?? 'gemini-api'
+  const apiKey = preferredBrain === 'gemini-api' ? resolveGeminiApiKey() : ''
+  let primaryError: unknown
 
-  const genAI = new GoogleGenerativeAI(apiKey)
-  const modelId = config.chat?.geminiModel || CURRENT_GEMINI_CHAT_MODEL
-  const model = genAI.getGenerativeModel({ model: modelId })
+  // Preserve the direct Gemini checkpointed request only when Settings actually
+  // prefers Gemini. This avoids silently overriding a configured summary brain.
+  // canServe also honors the provider's enabled flag and credential-store key.
+  const geminiResting = brainCooldown('gemini-api')
+  if (preferredBrain === 'gemini-api' && apiKey && !geminiResting && await router.canServe('gemini-api', 'chat')) {
+    // All dynamic setup above may await; re-check immediately before the provider
+    // attempt so an exclusion during setup cannot send transcript text.
+    if (!eligibleToGenerate(shouldGenerate)) return new Map()
 
+    const genAI = new GoogleGenerativeAI(apiKey)
+    const modelId = config.chat?.geminiModel || CURRENT_GEMINI_CHAT_MODEL
+    const model = genAI.getGenerativeModel({ model: modelId })
+
+    const prompt = buildSentimentPrompt(windows)
+
+    // One ledger row for the call; an unknown checkpoint is left pending by the
+    // existing providerCheckpoints contract and is never cleared here.
+    const startedAt = Date.now()
+    const request = () => withCallRecord({ step: 'timeline', recordingId, route: 'direct:gemini-sdk' }, async () => {
+      const body = {
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { maxOutputTokens: 4096, thinkingConfig: { thinkingBudget: 0 } } as never
+      }
+      // The owner's Stop aborts the SDK request itself.
+      const response = signal ? await model.generateContent(body, { signal }) : await model.generateContent(body)
+      reportGeminiCall(modelId, response.response.usageMetadata, startedAt)
+      recordGeminiUsage(modelId, response.response.usageMetadata)
+      let text = ''
+      try { text = response.response.text() } catch { /* Save empty/blocked responses too. */ }
+      return { text, usage: response.response.usageMetadata }
+    })
+
+    try {
+      const result = recordingId
+        ? await providerCheckpoints(recordingId, undefined, shouldGenerate).execute(
+            JSON.stringify(['timeline-v1', modelId, prompt]), request)
+        : await request()
+      const scores = parseWindowScores(result.text)
+      if (!hasCompleteWindowScores(scores, windows)) {
+        throw new Error('Gemini returned incomplete timeline sentiment scores')
+      }
+      onProvider?.({ provider: 'gemini', model: modelId, execution: 'cloud' })
+      return scores
+    } catch (error) {
+      // Cancellation and fail-closed eligibility are not provider failures and
+      // must not trigger a second brain attempt.
+      if (!eligibleToGenerate(shouldGenerate) || isAbortError(error)) throw error
+      primaryError = error
+      noteBrainFailure('gemini-api', errorMessage(error))
+    }
+  }
+
+  // Mirror summary fallback filtering: never retry Gemini after its checkpointed
+  // request, and allow local/managed brains only when the configured summary
+  // route explicitly selects them. If the global default is the primary, allow
+  // that selected brain through the router's primary call as well.
+  const fallbackPreference = summaryRoute ?? (preferredBrain === 'gemini-api' ? undefined : preferredBrain)
+  const exclude: BrainId[] = ['gemini-api', ...LOCAL_TIMELINE_BRAINS.filter((id) => id !== fallbackPreference)]
+  const prompt = buildSentimentPrompt(windows)
+  const parsed: { scores: Map<number, number> | null } = { scores: null }
+  try {
+    const served = await router.chatUntil(
+      'summary',
+      [{ role: 'user', content: prompt }],
+      {
+        json: true, disableThinking: true, effort: 'low', shouldGenerate,
+        // The managed client caps its default to the paired model's advertised limit.
+        maxTokens: preferredBrain === 'model-host-generate' ? undefined : 4096
+      },
+      {
+        exclude,
+        accept: (answer) => {
+          const scores = parseWindowScores(answer)
+          if (!hasCompleteWindowScores(scores, windows)) return false
+          parsed.scores = scores
+          return true
+        }
+      }
+    )
+    if (served && parsed.scores) {
+      const descriptor = getBrainRegistry().get(served.brainId)?.descriptor?.()
+      const execution: TimelineProviderExecution = served.brainId === 'model-host-generate'
+        ? 'provider-managed'
+        : descriptor?.dataLeavesMachine === false ? 'local' : 'cloud'
+      onProvider?.({ provider: served.brainId, model: null, execution })
+      return parsed.scores
+    }
+  } catch (error) {
+    if (!eligibleToGenerate(shouldGenerate) || isAbortError(error)) throw error
+    if (!primaryError) throw error
+  }
+
+  if (!eligibleToGenerate(shouldGenerate)) return new Map()
+  if (primaryError) throw primaryError
+  if (geminiResting && preferredBrain === 'gemini-api') {
+    throw new Error(
+      `Gemini is not available until ${new Date(geminiResting.until).toISOString()} ` +
+      `(${geminiResting.reason}); no brain returned valid timeline sentiment scores`
+    )
+  }
+  if (preferredBrain === 'gemini-api' && !apiKey) {
+    throw new Error('Gemini API key not configured and no brain returned valid timeline sentiment scores')
+  }
+  throw new Error('No configured brain returned valid timeline sentiment scores')
+}
+
+const LOCAL_TIMELINE_BRAINS: BrainId[] = ['ollama', 'openai-compatible', 'model-host-generate']
+
+function buildSentimentPrompt(windows: SentimentWindow[], managed = false): string {
   const windowBlock = windows
     .map((w) => `#${w.index} [${formatClock(w.startSec)}-${formatClock(w.endSec)}]\n${w.text}`)
     .join('\n\n')
-
-  const prompt = `You are scoring the emotional sentiment of consecutive segments of a meeting transcript.
+  return `You are scoring the emotional sentiment of consecutive segments of a meeting transcript.
 For EACH numbered segment, return a sentiment score from -1.0 to 1.0:
   -1.0 = very negative / tense / conflict / frustration
    0.0 = neutral / factual
   +1.0 = very positive / collaborative / agreement / enthusiasm
 Judge the tone of the conversation in that segment, in whatever language it is written.
 
-Respond with ONLY a JSON array, one object per segment, no prose:
-[{"i": 0, "score": -0.2}, {"i": 1, "score": 0.5}]
+Respond with ONLY ${managed
+    ? 'a JSON object whose scores array contains one object per segment, no prose:\n{"scores":[{"i":0,"score":-0.2}]}'
+    : 'a JSON array, one object per segment, no prose:\n[{"i": 0, "score": -0.2}, {"i": 1, "score": 0.5}]'}
 
 Segments:
 ${windowBlock}`
+}
 
-  // One ledger row for the call; what it throws still reaches the caller, which omits the sentiment series.
-  const startedAt = Date.now()
-  const request = () => withCallRecord({ step: 'timeline', recordingId, route: 'direct:gemini-sdk' }, async () => {
-    const body = {
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: { maxOutputTokens: 4096, thinkingConfig: { thinkingBudget: 0 } } as never
-    }
-    const response = signal ? await model.generateContent(body, { signal }) : await model.generateContent(body)
-    reportGeminiCall(modelId, response.response.usageMetadata, startedAt)
-    recordGeminiUsage(modelId, response.response.usageMetadata)
-    let text = ''
-    try { text = response.response.text() } catch { /* Save empty/blocked responses too. */ }
-    return { text, usage: response.response.usageMetadata }
-  })
-  const result = recordingId ? await providerCheckpoints(recordingId, undefined, shouldGenerate).execute(
-    JSON.stringify(['timeline-v1', modelId, prompt]), request) : await request()
-  return parseWindowScores(result.text)
+function hasCompleteWindowScores(scores: Map<number, number>, windows: SentimentWindow[]): boolean {
+  return scores.size === windows.length && windows.every((window) => scores.has(window.index))
+}
+
+function isAbortError(error: unknown): boolean {
+  return !!error && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError'
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /**
@@ -660,6 +814,20 @@ export function parseWindowScores(text: string): Map<number, number> {
  * to anchoring on the turn where their `assignee` is first mentioned; only items
  * with no recoverable offset at all are dropped (with a logged count).
  */
+export function deriveTopicMarkers(topics: string[], turns: SpeakerTurn[]): EventMarker[] {
+  const turnText = turns.map(turn => ' ' + normalize(turn.text) + ' ')
+  const seen = new Set<string>()
+  return topics.flatMap((label, index) => {
+    const topic = normalize(label)
+    if (!topic || seen.has(topic)) return []
+    seen.add(topic)
+    const hit = turnText.findIndex(text => text.includes(' ' + topic + ' '))
+    if (hit < 0) return []
+    const refId = 'txt_' + index
+    return [{ id: 'marker_' + refId, kind: 'note', atSec: round2(turns[hit].start), label, refId }]
+  })
+}
+
 export function deriveEventMarkers(items: TimelineItem[], turns: SpeakerTurn[]): EventMarker[] {
   if (items.length === 0 || turns.length === 0) return []
 
@@ -963,6 +1131,16 @@ export async function analyzeTimeline(
     return { ...EMPTY }
   }
 
+  const { getConfig } = await import('./config')
+  const timelineSettings = () => readProcessingTaskSettings(getConfig().processingTasks, 'timeline')
+  const timelineEnabled = () => timelineSettings().modelSelection !== 'off'
+  const selection = timelineSettings()
+  const identity = (prefs: typeof selection) => JSON.stringify([prefs.granularity, prefs.minSegmentSeconds, prefs.labels])
+  const sameSelection = () => identity(timelineSettings()) === identity(selection)
+  if (!timelineEnabled() || !isRecordingEligible(id)) {
+    onProgress?.({ stage: 'complete', progress: 100 })
+    return { ...EMPTY }
+  }
   const row = queryOne<TranscriptRow>(TRANSCRIPT_ROW_SELECT, [id])
   if (!row) return { ...EMPTY }
 
@@ -973,8 +1151,13 @@ export async function analyzeTimeline(
   // throws) so consumers get a structured errorKind instead of guessing from
   // message text. The caller's own onError, if any, still runs.
   let analysisError: AnalysisError | undefined
+  let sentimentProvider: TimelineProviderInfo | undefined
   const callerOnError = sentimentOpts?.onError
+  const callerOnProvider = sentimentOpts?.onProvider
+  const { granularity, minSegmentSeconds, labels } = selection
   const sentimentSegments = await deriveSentimentSegments(turns, {
+    ...(typeof granularity === 'number' ? { targetWindowSec: granularity * 60 } : {}),
+    ...(minSegmentSeconds == null ? {} : { minimumWindowSec: minSegmentSeconds }),
     ...sentimentOpts,
     // ADV43-3 (round-45) — MANDATORY fail-closed gate for the production scorer.
     // geminiWindowScorer awaits a dynamic config import before generateContent;
@@ -982,17 +1165,28 @@ export async function analyzeTimeline(
     // the Gemini call, so an exclusion committed during the scorer's setup aborts
     // the provider call (no transcript windows sent). Set AFTER the spread so it
     // is not overridden by a caller-supplied value.
-    shouldGenerate: () => !sentimentOpts?.signal?.aborted && isRecordingEligible(id),
+    shouldGenerate: () => timelineEnabled() && sameSelection() && !sentimentOpts?.signal?.aborted && isRecordingEligible(id),
     recordingId: id,
     onError: (err) => {
       analysisError = classifyAnalysisError(err)
       callerOnError?.(err)
+    },
+    onProvider: (provider) => {
+      sentimentProvider = provider
+      callerOnProvider?.(provider)
     }
   })
 
+  if (!sameSelection()) return { ...EMPTY }
   onProgress?.({ stage: 'markers', progress: 70 })
-  const items = getTimelineItemsForRecording(id)
-  const eventMarkers = deriveEventMarkers(items, turns)
+  const items = labels === 'topics' ? [] : getTimelineItemsForRecording(id)
+  const publicItems = labels === 'topics-decisions' ? items.filter(item => item.kind === 'decision') : items
+  const eventMarkers = deriveEventMarkers(publicItems, turns)
+  if (labels === 'topics' || labels === 'topics-decisions') {
+    const source = queryOne<{ topics: string | null }>('SELECT topics FROM transcripts WHERE recording_id = ?', [id])
+    eventMarkers.push(...deriveTopicMarkers(parseStringArray(source?.topics), parseSpeakerTurns(row.speakers, true)))
+    eventMarkers.sort((a, b) => a.atSec - b.atSec)
+  }
 
   // Persist the v2 envelope: segments + per-component completion flags + the
   // content hash of the transcript AS ANALYZED. Markers derivation is pure and
@@ -1014,7 +1208,7 @@ export async function analyzeTimeline(
   // `shouldPersist` (the pipeline's in-flight cancel via isRecordingProcessable).
   // A purge/trash/exclusion landing during the sentiment await must not persist a
   // timeline derivative for a now-ineligible recording.
-  if (!isRecordingEligible(id) || (shouldPersist && !shouldPersist())) {
+  if (!timelineEnabled() || !sameSelection() || !isRecordingEligible(id) || (shouldPersist && !shouldPersist())) {
     console.log(`[Timeline] Recording ${id} became ineligible mid-analysis — timeline not persisted`)
   } else {
     run('UPDATE transcripts SET sentiment_segments = ?, event_markers = ? WHERE recording_id = ?', [
@@ -1035,9 +1229,10 @@ export async function analyzeTimeline(
     sentimentAnalyzed: !analysisError,
     markersAnalyzed: true
   }
+  const providerResult = sentimentProvider ? { sentimentProvider } : {}
   return analysisError
-    ? { sentimentSegments, eventMarkers, analysisStatus, analysisError }
-    : { sentimentSegments, eventMarkers, analysisStatus }
+    ? { sentimentSegments, eventMarkers, analysisStatus, analysisError, ...providerResult }
+    : { sentimentSegments, eventMarkers, analysisStatus, ...providerResult }
 }
 
 function parseJsonArray<T>(json: string | null | undefined): T[] {

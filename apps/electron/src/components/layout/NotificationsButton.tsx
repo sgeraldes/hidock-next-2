@@ -38,7 +38,7 @@ import {
   isEarlierFailure,
   mergeDownloadQueues,
   operationLabel,
-  recordingForDownload
+  indexOperationRecordings
 } from './operationHistory'
 
 type MainDownloadQueueRow = Omit<DownloadQueueEntry, 'size'> & { fileSize: number }
@@ -113,6 +113,7 @@ export function NotificationsButton() {
   const txStats = useTranscriptionStats()
   const txQueue = useTranscriptionStore((s) => s.queue)
   const recordings = useUnifiedRecordings()
+  const recordingIndex = useMemo(() => indexOperationRecordings(recordings), [recordings])
   const openOperationsOverlay = useUIStore((s) => s.openOperationsOverlay)
   const { cancelDownload, cancelAllDownloads, cancelTranscription } = useOperations()
   const retry = useTranscriptionStore((s) => s.retry)
@@ -245,7 +246,7 @@ export function NotificationsButton() {
                   {item.status === 'pending' && <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-yellow-500/80" />}
                   {item.status === 'failed' && <AlertCircle className="h-4 w-4 shrink-0 text-red-500" />}
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm text-foreground">{operationLabel(recordings.find((r) => r.id === item.recordingId))}</div>
+                    <div className="truncate text-sm text-foreground">{operationLabel(recordingIndex.byId.get(item.recordingId))}</div>
                     <div className="truncate text-[11px] text-muted-foreground">
                       {transcriptionStatus(item.status)}
                     </div>
@@ -260,7 +261,7 @@ export function NotificationsButton() {
                 </li>
               ))}
               {downloads.map((dl) => {
-                const dlLabel = operationLabel(recordingForDownload(recordings, dl.filename))
+                const dlLabel = operationLabel(recordingIndex.byFilename.get(dl.filename))
                 return (
                 <li key={`dl-${dl.filename}`} className="flex items-center gap-2.5 rounded-md px-2 py-1.5">
                   {dl.status === 'failed' ? (

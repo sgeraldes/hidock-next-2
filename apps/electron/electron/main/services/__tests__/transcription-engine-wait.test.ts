@@ -41,6 +41,20 @@ describe('noEngineCouldTakeJob', () => {
   it('is false with no attempts', () => {
     expect(noEngineCouldTakeJob([])).toBe(false)
   })
+
+  it('can wait when the only failures were temporary, without treating an audio error as an outage', () => {
+    const unavailable = { outcome: 'skipped-unavailable', errorClass: 'unavailable' } as const
+    expect(noEngineCouldTakeJob([unavailable, { outcome: 'failed', errorClass: 'quota' }], true)).toBe(true)
+    expect(noEngineCouldTakeJob([unavailable, { outcome: 'failed', errorClass: 'transient' }], true)).toBe(true)
+    expect(noEngineCouldTakeJob([unavailable, { outcome: 'failed', errorClass: 'input' }], true)).toBe(false)
+    expect(noEngineCouldTakeJob([
+      { outcome: 'failed', errorClass: 'credentials', automaticRetryAllowed: false },
+      { outcome: 'failed', errorClass: 'transient' }
+    ], true)).toBe(true)
+    expect(noEngineCouldTakeJob([
+      unavailable, { outcome: 'failed', errorClass: 'transient', automaticRetryAllowed: false }
+    ], true)).toBe(false)
+  })
 })
 
 describe('failedOnlyForLackOfEngine', () => {

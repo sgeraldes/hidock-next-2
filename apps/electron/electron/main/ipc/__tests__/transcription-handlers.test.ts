@@ -10,6 +10,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { ipcMain } from 'electron'
 import { registerTranscriptionHandlers } from '../transcription-handlers'
 
+vi.mock('../../services/config', () => ({ getConfig: () => ({ transcription: {} }) }))
+
 vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn() }
 }))
@@ -21,8 +23,17 @@ const mockGetQueueState = vi.fn()
 const mockRestartLocalStage = vi.fn()
 const mockGetEngineChainAvailability = vi.fn()
 const mockGetTranscriptionAttempts = vi.fn()
+const mockRequestRemoteRecovery = vi.fn()
+const mockRequestCompletedRecovery = vi.fn()
+const mockNotifyRecovered = vi.fn()
+vi.mock('../../services/remote-job-recovery', () => ({
+  listInterruptedRemoteJobs: () => [],
+  requestCompletedRemoteRecovery: (input: unknown) => mockRequestCompletedRecovery(input),
+  requestInterruptedRemoteRecovery: (input: unknown) => mockRequestRemoteRecovery(input),
+}))
 
 vi.mock('../../services/transcription', () => ({
+  notifyRecoveredRemoteTranscript: (recordingId: string) => mockNotifyRecovered(recordingId),
   pauseQueue: (...a: any[]) => mockPauseQueue(...a),
   resumeQueue: (...a: any[]) => mockResumeQueue(...a),
   reorderQueueItem: (...a: any[]) => mockReorderQueueItem(...a),
@@ -52,15 +63,69 @@ describe('transcription-handlers', () => {
 
   it('registers queue-control and local-stage restart channels', () => {
     expect(Object.keys(handlers).sort()).toEqual([
+      'recordings:checkRecordingRouting',
+      'recordings:getRoutingPolicy',
+      'recordings:retryRecordingWithRouting',
+      'recordings:saveRoutingPolicy',
+      'recordings:simulateRouting',
       'transcription:attempts',
       'transcription:engineAvailability',
       'transcription:importCompletedRemoteJobReceipt',
+      'transcription:interrupted-remote',
       'transcription:pause',
       'transcription:queueState',
+      'transcription:recover-completed-remote',
+      'transcription:recover-remote',
       'transcription:reorder',
       'transcription:restartLocalStage',
       'transcription:resume'
     ])
+  })
+
+  it('accepts only an explicit recording, job UUID and positive observed revision for recovery', async () => {
+    const input = { recordingId: 'rec', jobId: 'abeaab10-d552-419a-8ca2-e102306fb8ae', expectedRevision: 4 }
+    mockRequestRemoteRecovery.mockReturnValue({ jobId: input.jobId, status: 'reconciling' })
+    expect(await handlers['transcription:recover-remote'](null, { ...input, expectedRevision: -1 }))
+      .toMatchObject({ success: false })
+    expect(await handlers['transcription:recover-remote'](null, { ...input, hostUrl: 'https://example.test' }))
+      .toMatchObject({ success: false })
+    expect(mockRequestRemoteRecovery).not.toHaveBeenCalled()
+    expect(await handlers['transcription:recover-remote'](null, input)).toMatchObject({ success: true })
+    expect(mockRequestRemoteRecovery).toHaveBeenCalledExactlyOnceWith(input)
+  })
+
+  it('accepts only persisted identifiers for completed-result recovery and publishes the refresh', async () => {
+    const input = { recordingId: 'rec', jobId: 'abeaab10-d552-419a-8ca2-e102306fb8ae', expectedRevision: 4 }
+    const completed = { recordingId: input.recordingId, jobId: input.jobId, status: 'recovered' }
+    mockRequestCompletedRecovery.mockResolvedValue(completed)
+    expect(await handlers['transcription:recover-completed-remote'](null, { ...input, result: {} }))
+      .toMatchObject({ success: false })
+    expect(await handlers['transcription:recover-completed-remote'](null, input)).toMatchObject({ success: true })
+    expect(mockRequestCompletedRecovery).toHaveBeenCalledExactlyOnceWith(input)
+    expect(mockNotifyRecovered).toHaveBeenCalledExactlyOnceWith(input.recordingId)
+  })
+
+  it('runs a typed preview with draft conditions and rejects unexpected input', async () => {
+    const sample = { input: 'recorded', audio: 'stereo', language: 'es', durationSeconds: 4020,
+      host: 'ready', capabilityReady: true, cloud: 'billing' }
+    const result = await handlers['recordings:simulateRouting'](null, { rules: [], sample })
+    expect(result).toMatchObject({ success: true, data: { action: 'default' } })
+    expect(await handlers['recordings:simulateRouting'](null, { rules: [], sample: { ...sample, host: 'invented' } }))
+      .toMatchObject({ success: false })
+    expect(await handlers['recordings:retryRecordingWithRouting'](null, { recordingId: 'rec-1', requestId: '!' }))
+      .toMatchObject({ success: false })
+  })
+
+  it('distinguishes billing exhaustion, limits and unknown delivery in historical evidence', async () => {
+    const row = { engine: 'gemini', attempt: 1, outcome: 'failed', startedAt: 't', durationMs: 1, waitedSeconds: 0 }
+    mockGetTranscriptionAttempts.mockReturnValue([
+      { ...row, message: 'HTTP 402' }, { ...row, message: 'HTTP 429' },
+      { ...row, message: 'Audio receipt not confirmed' }, { ...row, message: 'Remote worker awaiting-upload; automatic retry disabled' },
+      { ...row, message: 'Connection failed' }
+    ])
+    const attempts = await handlers['transcription:attempts'](null, 'rec-1')
+    expect(attempts.map((attempt: { reason?: string }) => attempt.reason))
+      .toEqual(['billing-depleted', 'rate-limited', 'upload-unconfirmed', 'upload-unconfirmed', undefined])
   })
 
   it('validates the local restart and reports a supervisor refusal', async () => {

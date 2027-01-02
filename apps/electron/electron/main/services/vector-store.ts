@@ -26,12 +26,32 @@ import {
   isRecordingEligible
 } from './recording-eligibility'
 import { getEmbeddingsService } from './embeddings'
+import { HOST_EMBED_BATCH_BYTES, HOST_EMBED_BATCH_CHUNKS } from './brains/model-host-embed-brain'
 import { ragSettings } from './rag-settings'
+import { isIncrementalSearchRefreshEnabled } from './search-refresh-policy'
+import {
+  SEARCH_EMBEDDING_DIMENSIONS,
+  searchEmbeddingExecution,
+  SearchEmbeddingIndexError,
+  unavailableSearchEmbedding,
+} from './search-embedding-policy'
 import { yieldToEventLoop, mainThreadBudget } from './event-loop'
 
 // 2026-10-04: 1024-row metadata scans kept the copied-library restore's
 // longest stretch at 40 ms without the timer overhead of 128-row scans.
 const RESTORE_SCAN_BATCH = 1024
+
+function fitHostBatch(batch: number[], chunks: string[]): number[] {
+  let bytes = 2 // JSON array brackets
+  for (let i = 0; i < batch.length; i++) {
+    bytes += Buffer.byteLength(JSON.stringify(chunks[batch[i]]), 'utf8') + (i ? 1 : 0)
+    if (bytes > HOST_EMBED_BATCH_BYTES) {
+      if (!i) throw new Error('Remote embedding chunk exceeds the request size limit')
+      return batch.slice(0, i)
+    }
+  }
+  return batch
+}
 
 interface VectorDocument {
   id: string
@@ -260,6 +280,9 @@ function diversifyResults(sorted: SearchResult[], topK: number): SearchResult[] 
 }
 
 class VectorStore {
+  private indexing = new Set<string>()
+
+  getActiveIndexCount(): number { return this.indexing.size }
   private documents: Map<string, VectorDocument> = new Map()
   private initialized = false
   private restoredProvider: string | null | undefined
@@ -374,6 +397,11 @@ class VectorStore {
     db.run(`CREATE TABLE IF NOT EXISTS vector_index_pending (
       recording_id TEXT NOT NULL, embed_provider TEXT NOT NULL,
       PRIMARY KEY(recording_id, embed_provider))`)
+    // Older builds could leave pending markers after permanently removing a recording.
+    if (queryOne("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recordings'")) {
+      db.run(`DELETE FROM vector_index_pending
+        WHERE NOT EXISTS (SELECT 1 FROM recordings WHERE id = vector_index_pending.recording_id)`)
+    }
 
     // Create vector_embeddings table (separate from database.ts embeddings table)
     db.run(`
@@ -986,8 +1014,12 @@ class VectorStore {
     content: string,
     metadata: VectorDocument['metadata']
   ): Promise<string | null> {
+    const execution = searchEmbeddingExecution()
     const capturedProvider = await getEmbeddingsService().activeProviderId()
-    const embedding = await getEmbeddingsService().generateEmbedding(content, { expectedProviderId: capturedProvider })
+    if (execution && !capturedProvider) throw unavailableSearchEmbedding(execution)
+    const embedding = await getEmbeddingsService().generateEmbedding(content, {
+      expectedProviderId: capturedProvider, ...(execution ? { expectedExecution: execution } : {})
+    })
     if (!embedding) {
       console.error('Failed to generate embedding for document')
       return null
@@ -1069,27 +1101,39 @@ class VectorStore {
        */
       shouldGenerate?: () => boolean
       expectedProviderId?: string
+      explicitRefresh?: boolean
       maxBatches?: number
       onBatchCommitted?: (chunks: number) => void
     }
   ): Promise<number> {
+    if (!metadata.explicitRefresh && !isIncrementalSearchRefreshEnabled()) return 0
+    const execution = searchEmbeddingExecution()
     await this.ensureActivePartition()
     this.ensureSchema()
     // Destructure the gates out so they never land on a stored chunk's metadata.
-    const { shouldPersist, shouldGenerate, signal, expectedProviderId, maxBatches, onBatchCommitted, ...chunkMeta } = metadata
+    const { shouldPersist, shouldGenerate, signal, expectedProviderId, explicitRefresh, maxBatches, onBatchCommitted, ...chunkMeta } = metadata
     if (signal?.aborted) return 0
     // Check if already indexed FOR THE ACTIVE PROVIDER'S PARTITION. Chunks
     // embedded by another provider do NOT count — that is exactly the
     // provider-switch reindex path (the same recording gets a second set of
     // chunks under the new partition; the old set stays as the backup).
     const partitionProvider = await getEmbeddingsService().activeProviderId()
+    if (execution && !partitionProvider) throw unavailableSearchEmbedding(execution)
+    if (!explicitRefresh && !isIncrementalSearchRefreshEnabled()) return 0
     if (expectedProviderId && partitionProvider !== expectedProviderId) throw new Error('Embedding route changed')
     const { chunkSize, chunkOverlap } = ragSettings()
     const chunks = chunkText(transcript, chunkSize, chunkOverlap)
     const db = getDatabase()
+    const claim = chunkMeta.recordingId && partitionProvider
+      ? JSON.stringify([chunkMeta.recordingId, partitionProvider])
+      : null
+    if (claim && this.indexing.has(claim)) {
+      throw new Error('This recording is already being indexed. Retry after the current indexing request finishes.')
+    }
     // Small WAL checkpoints for the whole recording: every batch and the
     // pending-marker writes commit between them (PR #175).
     const release = acquireOrganizationCheckpointBudget()
+    if (claim) this.indexing.add(claim)
     try {
       // Check actual chunk text as well as index: an interrupted or edited transcript
       // must not become complete merely because one old chunk exists.
@@ -1107,9 +1151,14 @@ class VectorStore {
       const checkpoint = mainThreadBudget('VectorIndex')
       // Persist bounded batches. A failed later batch resumes at the first missing
       // chunk instead of regenerating vectors that already reached SQLite.
-      for (let offset = 0; offset < missing.length; offset += 4) {
-        if (maxBatches !== undefined && offset / 4 >= maxBatches) return indexed
-        const batch = missing.slice(offset, offset + 4)
+      const remote = partitionProvider?.startsWith('model-host-embed:')
+      const batchLimit = remote ? HOST_EMBED_BATCH_CHUNKS : 4
+      let batches = 0
+      while (indexed < missing.length) {
+        if (!explicitRefresh && !isIncrementalSearchRefreshEnabled()) return indexed
+        if (maxBatches !== undefined && batches >= maxBatches) return indexed
+        const candidates = missing.slice(indexed, indexed + batchLimit)
+        const batch = remote ? fitHostBatch(candidates, chunks) : candidates
         // ADV41-2 (round-43) — PRE-PROVIDER gate, adjacent to the provider call with
         // NO await between here and generateEmbeddings. A top-of-function or batch
         // snapshot is defeated when an owner exclusion commits while an EARLIER
@@ -1131,7 +1180,8 @@ class VectorStore {
         // falls back to Ollama, an exclusion committed during that window must not
         // reach the fallback provider either.
         const embeddings = await getEmbeddingsService().generateEmbeddings(batch.map(index => chunks[index]), {
-          shouldGenerate, purpose: 'passage', expectedProviderId: partitionProvider, ...(signal ? { signal } : {})
+          shouldGenerate, purpose: 'passage', expectedProviderId: partitionProvider,
+          ...(execution ? { expectedExecution: execution } : {}), ...(signal ? { signal } : {})
         })
         // The provider wait is not a main-thread hold.
         checkpoint.reset()
@@ -1155,8 +1205,8 @@ class VectorStore {
         const dims = embeddings.find(Boolean)?.length ?? 0
         if (!recordingArena || recordingArena.dims !== dims) {
           // Only the chunks this call will index: maxBatches can stop it early.
-          const remaining = missing.length - offset
-          const planned = maxBatches === undefined ? remaining : Math.min(remaining, (maxBatches - offset / 4) * 4)
+          const remaining = missing.length - indexed
+          const planned = maxBatches === undefined ? remaining : Math.min(remaining, (maxBatches - batches) * batchLimit)
           recordingArena = { dims, values: new Float32Array(dims * planned), used: 0 }
         }
         const arena = recordingArena.values
@@ -1229,10 +1279,11 @@ class VectorStore {
         for (const doc of added) { this.corpusRevision++; this.documents.set(doc.id, doc) }
         recordingArena.used = arenaOffset
         indexed += added.length
+        batches++
         onBatchCommitted?.(batch.length)
         // Provider adapters may resolve synchronously (local/cache), so a long
         // transcript is many batches in one turn. The shared budget yields once
-        // the hold reaches 20 ms instead of paying a timer per 4-chunk batch.
+        // the hold reaches 20 ms instead of paying a timer per batch.
         await checkpoint()
       }
       if (signal?.aborted || (shouldPersist && !shouldPersist())) return 0
@@ -1248,7 +1299,10 @@ class VectorStore {
       }
       console.log(`Indexed ${indexed} chunks for transcript`)
       return indexed
-    } finally { release() }
+    } finally {
+      if (claim) this.indexing.delete(claim)
+      release()
+    }
   }
 
   /**
@@ -1312,11 +1366,52 @@ class VectorStore {
     )
   }
 
-  async search(query: string, topK = 5): Promise<SearchResult[]> {
+  async searchEmbeddingIndexIssue(): Promise<string | null> {
+    const execution = searchEmbeddingExecution()
+    if (!execution) return null
     await this.ensureActivePartition()
+    const provider = await getEmbeddingsService().activeProviderId()
+    try {
+      this.hasSearchEmbeddingIndex(provider, execution)
+      return null
+    } catch (error) {
+      if (error instanceof SearchEmbeddingIndexError) return error.message
+      throw error
+    }
+  }
+
+  private hasSearchEmbeddingIndex(activeProvider: string | null, execution: ReturnType<typeof searchEmbeddingExecution>): boolean {
+    if (!execution) return true
+    if (!activeProvider) throw unavailableSearchEmbedding(execution)
+    if (!this.initialized) return false
+
+    for (const doc of this.documents.values()) {
+      if (doc.metadata.embedProvider === activeProvider && doc.embedding.length === SEARCH_EMBEDDING_DIMENSIONS) return true
+    }
+    const hasStoredVectors = this.documents.size > 0 || !!queryOne(
+      'SELECT 1 AS present FROM vector_embeddings LIMIT 1'
+    )
+    if (hasStoredVectors) {
+      throw new SearchEmbeddingIndexError(
+        'The selected embedding space cannot search the existing index. Index this space in Settings → Embeddings.'
+      )
+    }
+    return false
+  }
+
+  async search(query: string, topK = 5, rerank = true): Promise<SearchResult[]> {
+    const execution = searchEmbeddingExecution()
+    // An explicit query can arrive before the background index restore starts.
+    // Load its selected partition before classifying the index as missing.
+    if (execution) await this.initialize()
+    else await this.ensureActivePartition()
     const activeProvider = await getEmbeddingsService().activeProviderId()
-    const queryEmbedding = await getEmbeddingsService().generateEmbedding(query, { purpose: 'query', expectedProviderId: activeProvider })
+    if (!this.hasSearchEmbeddingIndex(activeProvider, execution)) return []
+    const queryEmbedding = await getEmbeddingsService().generateEmbedding(query, {
+      purpose: 'query', expectedProviderId: activeProvider, ...(execution ? { expectedExecution: execution } : {})
+    })
     if (!queryEmbedding) {
+      if (execution) throw new Error('The selected embedding provider could not embed the query.')
       console.error('Failed to generate query embedding')
       return []
     }
@@ -1375,7 +1470,8 @@ class VectorStore {
     // A privacy change may have committed during any yield. No await separates
     // this final eligibility check from reading the surviving chunk text.
     const eligible = new Set(this.filterEligibleDocs(results.map(r => r.document)))
-    const top = diversifyResults(results.filter(r => eligible.has(r.document)), topK)
+    const ranked = results.filter(r => eligible.has(r.document))
+    const top = rerank ? diversifyResults(ranked, topK) : ranked.slice(0, topK)
     // Hydrate only the survivors: topK is single digits in every caller, so
     // this is a handful of rows read against the ~100 MB the index no longer
     // keeps resident for all 237k chunks. hydrateContent returns copies; the
@@ -1390,6 +1486,7 @@ class VectorStore {
    * knowledge base, not just newly transcribed recordings.
    */
   async backfillMissingTranscripts(): Promise<{ indexed: number; skipped: number }> {
+    if (!isIncrementalSearchRefreshEnabled()) return { indexed: 0, skipped: 0 }
     // Waiting preserves bounded restore work and avoids treating legacy rows as
     // missing while the yielding repair has only labelled its first page.
     if (this.labelRepair) await this.labelRepair
@@ -1554,18 +1651,31 @@ class VectorStore {
   async searchWithinMeeting(
     meetingId: string,
     query: string,
-    topK = 5
+    topK = 5,
+    tolerateUnavailableEmbedding = true
   ): Promise<SearchResult[]> {
+    const execution = searchEmbeddingExecution()
+    if (execution) await this.initialize()
     const docs = await this.searchByMeeting(meetingId)
+    const activeProvider = docs[0]?.metadata.embedProvider ?? await getEmbeddingsService().activeProviderId()
+    if (!this.hasSearchEmbeddingIndex(activeProvider, execution)) return []
+    if ((!tolerateUnavailableEmbedding || execution) && !docs.length) return []
+    if (execution && !docs.some(doc => doc.embedding.length === SEARCH_EMBEDDING_DIMENSIONS)) {
+      throw new SearchEmbeddingIndexError('This meeting has no vectors compatible with the selected embedding space.')
+    }
     const queryEmbedding = await getEmbeddingsService().generateEmbedding(query, {
-      purpose: 'query', expectedProviderId: docs[0]?.metadata.embedProvider ?? await getEmbeddingsService().activeProviderId()
+      purpose: 'query', expectedProviderId: activeProvider, ...(execution ? { expectedExecution: execution } : {})
     })
 
     if (!queryEmbedding) {
+      if (!tolerateUnavailableEmbedding || execution) throw new Error('Query embeddings are unavailable')
       return docs.slice(0, topK).map((document) => ({ document, score: 0.5 }))
     }
 
-    const scored = docs.map((document) => ({
+    if (execution && await getEmbeddingsService().activeProviderId() !== activeProvider) return []
+    const compatible = tolerateUnavailableEmbedding && !execution
+      ? docs : docs.filter(doc => doc.embedding.length === queryEmbedding.length)
+    const scored = compatible.map((document) => ({
       document,
       score:
         document.embedding.length === queryEmbedding.length
@@ -1754,6 +1864,8 @@ class VectorStore {
 
 // Singleton instance
 let vectorStoreInstance: VectorStore | null = null
+
+export function getActiveVectorIndexCount(): number { return vectorStoreInstance?.getActiveIndexCount() ?? 0 }
 
 export function getVectorStore(): VectorStore {
   if (!vectorStoreInstance) {

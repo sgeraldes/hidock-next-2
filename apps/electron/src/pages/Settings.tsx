@@ -1,3 +1,4 @@
+import { LiveAudioStatusPanel } from '@/components/LiveAudioStatusPanel'
 import { RetrievalTraceSettings } from '@/features/settings/RetrievalTraceSettings'
 import { useEffect, useState, useCallback, useMemo, useRef, type KeyboardEvent } from 'react'
 import {
@@ -37,6 +38,8 @@ import { HealthCheck } from '@/components/HealthCheck'
 import { ConnectorsSettings } from '@/components/settings/ConnectorsSettings'
 import { AIBrainsSettings } from '@/components/settings/AIBrainsSettings'
 import { FeaturesSettings } from '@/components/settings/FeaturesSettings'
+import { RoutingRules } from '@/components/settings/RoutingRules'
+import { PipelineMonitor } from '@/components/layout/PipelineMonitor'
 import { ModelHostSettings } from '@/components/settings/ModelHostSettings'
 import { LibraryMaintenanceCard } from '@/components/settings/LibraryMaintenanceCard'
 import { SpeakerSetupPanel } from '@/components/settings/SpeakerSetupPanel'
@@ -50,6 +53,8 @@ import { AboutSection } from '@/features/settings/AboutSection'
 import { ReleasesSection } from '@/features/settings/ReleasesSection'
 import { DecisionsSection } from '@/features/settings/DecisionsSection'
 import { PipelineSection } from '@/features/settings/PipelineSection'
+import { LiveAudioTaskControls, ProcessingTaskControls } from '@/features/settings/ProcessingTaskControls'
+import { liveDefaultProvider } from '@/shared/processing-task-settings'
 import {
   DEFAULT_SETTINGS_SECTION,
   getSettingsSection,
@@ -122,13 +127,23 @@ const TRANSCRIPTION_PROVIDERS = [
   }
 ] as const
 
+type ProcessingTab = 'Tasks' | 'Computers' | 'Live audio' | 'Activity'
+
 export function Settings({
+  selectedTab,
+  onTabChange,
   section,
-  onSectionChange
+  onSectionChange,
+  onSimulateRule,
+  focusSimulation
 }: {
   /** The page to show. Without one the whole list renders with no menu (tests, old links). */
+  selectedTab?: ProcessingTab
+  onTabChange?: (tab: ProcessingTab) => void
   section?: SettingsSectionId
   onSectionChange?: (id: SettingsSectionId) => void
+  onSimulateRule?: () => void
+  focusSimulation?: boolean
 } = {}) {
   const show = (id: SettingsSectionId) => !section || section === id
   // Voice recognition is part of transcription; with it off, its channels are closed.
@@ -155,6 +170,16 @@ export function Settings({
   const { config, loadConfig, updateConfig, configLoading } = useConfigStore()
   const { usage: storageUsage, reload: reloadStorageUsage } = useStorageUsage()
   const [pendingMove, setPendingMove] = useState<StorageMovePlan | null>(null)
+  const [localTab, setLocalTab] = useState<ProcessingTab>('Tasks')
+  const processingTab = selectedTab ?? localTab
+  const setProcessingTab = onTabChange ?? setLocalTab
+  const processing = section === 'processing' || section === 'transcription'
+  const currentTab = section === 'transcription' ? 'Rules' : section === 'processing' ? processingTab : null
+  const liveProvider = liveDefaultProvider(config?.transcription ?? {}, config?.processingTasks)
+  const liveLocalOnly = liveProvider === 'local-nemotron'
+  const liveRemote = liveProvider === 'remote-nemotron'
+  const liveName = liveLocalOnly ? 'Local stereo engine unavailable' : liveRemote ? 'Remote Nemotron' : 'Gemini Live'
+  const [routingLevel, setRoutingLevel] = useState<'Essential' | 'Guided' | 'Advanced'>('Essential')
   const [transcriptionPane, setTranscriptionPane] = useState<TranscriptionPane>('pipeline')
   const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null)
   const [storageError, setStorageError] = useState<string | null>(null) // B-SET-002: Storage error state
@@ -888,13 +913,60 @@ export function Settings({
 
   const activeSection = section ? getSettingsSection(section) : null
 
+  const liveChannelControl = (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+      <div className="min-w-0">
+        <p className="text-sm font-medium">Live microphone channel</p>
+        <p className="text-xs text-muted-foreground">
+          Which of the device&apos;s two channels is your microphone, used to label live
+          turns as you or them. Measured automatically; pin it if the labels come out
+          swapped.
+        </p>
+      </div>
+      <Select
+        value={liveMicChannelSetting}
+        disabled={saving}
+        onValueChange={async (value) => {
+          try {
+            // `null`, not `undefined`: saveConfig deep-merges and
+            // skips undefined, so "auto" used to leave the old pin
+            // in place and this control could only ever pin, never
+            // release. Clearing the measured value too is what makes
+            // it measure again instead of reusing a bad reading.
+            await updateConfig('transcription', {
+              liveMicChannel: value === 'auto' ? null : (Number(value) as 0 | 1),
+              ...(value === 'auto' ? { liveMicChannelMeasured: null } : {}),
+            })
+            setLiveMicChannelSetting(value)
+            toast.success('Saved', 'Applies to the next live session.')
+          } catch (error) {
+            toast.error('Could not save', String(error))
+          }
+        }}
+      >
+        <SelectTrigger className="w-56" aria-label="Live microphone channel">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="auto">Measure automatically</SelectItem>
+          <SelectItem value="0">Left channel</SelectItem>
+          <SelectItem value="1">Right channel</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+
+  )
+
   const pageBody = (
-      <div className="flex-1 overflow-auto p-6">
-        <div className={cn('mx-auto space-y-6', activeSection ? 'max-w-3xl' : 'max-w-2xl')}>
+      <div className={cn('flex-1 overflow-auto p-6',
+        (section === 'processing' || section === 'transcription') && 'mb-16')}>
+        <div className={cn('mx-auto space-y-6', section === 'processing' || section === 'transcription'
+          ? 'max-w-5xl' : activeSection ? 'max-w-3xl' : 'max-w-2xl')}>
           {activeSection && (
             <header className="space-y-1">
-              <h2 className="text-2xl font-semibold">{activeSection.label}</h2>
-              <p className="text-sm text-muted-foreground">{activeSection.description}</p>
+              {(section === 'processing' || section === 'transcription') && <p className="text-xs text-muted-foreground">Settings / Processing</p>}
+              <h2 className="text-2xl font-semibold">{processing ? 'Processing' : activeSection.label}</h2>
+              <p className="text-sm text-muted-foreground">{section === 'transcription' ? 'Decide which engine can run each job and what happens when the first route is unavailable.' : activeSection.description}</p>
             </header>
           )}
 
@@ -1194,7 +1266,47 @@ export function Settings({
             </>
           )}
 
-          {show('transcription') && (
+          {processing && (
+            <div className="flex flex-wrap gap-2 border-b border-border" aria-label="Processing settings">
+              {(['Tasks', 'Computers', 'Rules', 'Live audio', 'Activity'] as const).map(tab => (
+                <button key={tab} type="button" aria-pressed={currentTab === tab}
+                  className={cn('px-3 py-2 text-sm', currentTab === tab
+                    ? 'border-b-2 border-primary text-primary' : 'text-muted-foreground hover:text-foreground')}
+                  onClick={() => {
+                    if (tab === 'Rules') return onSectionChange?.('transcription')
+                    setProcessingTab(tab)
+                    if (!onTabChange && section !== 'processing') onSectionChange?.('processing')
+                  }}>{tab}</button>
+              ))}
+            </div>
+          )}
+          {currentTab === 'Activity' && <>
+            <PipelineMonitor inline />
+            <Button variant="outline" onClick={() => useUIStore.getState().setActivityLogExpanded(true)}>Open activity log</Button>
+          </>}
+          {currentTab === 'Computers' && <ModelHostSettings />}
+          {currentTab === 'Tasks' && <ProcessingTaskControls openLive={() => setProcessingTab('Live audio')}
+            navigate={onSectionChange} liveName={liveName} simulate={onSimulateRule} />}
+          {currentTab === 'Live audio' && <>
+            <LiveAudioStatusPanel />
+            <Card>
+            <CardHeader><CardTitle>Streaming settings</CardTitle>
+              <CardDescription>Configured provider · {liveName}</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {liveLocalOnly && (
+                <p className="text-sm text-amber-500">Live stereo requires a compatible engine. Capture continues for file processing.</p>
+              )}
+              {!liveLocalOnly && liveRemote && (
+                <p className="text-sm text-muted-foreground">Paired Nemotron processes the two source tracks independently.</p>
+              )}
+              {liveChannelControl}
+              <LiveAudioTaskControls />
+            </CardContent>
+            </Card>
+          </>}
+          {section === 'transcription' && <RoutingRules level={routingLevel} onLevelChange={setRoutingLevel} focusSimulation={focusSimulation} />}
+          {show('transcription') && (!section || routingLevel === 'Advanced') && (
             <>
             {/* Transcription Settings */}
             <Card>
@@ -1212,7 +1324,7 @@ export function Settings({
                     { id: 'gemini', label: 'Gemini', status: transcriptionProvider === 'gemini' ? 'Default' : isSavedSecret(geminiApiKey) || geminiApiKey ? 'Set up' : 'Not set up', tone: transcriptionProvider === 'gemini' ? 'ok' : 'off', icon: Sparkles },
                     { id: 'cloud', label: 'Cloud ASR', status: ['muse-voice', 'mai-transcribe-2'].includes(transcriptionProvider) ? 'Selected' : 'Optional', tone: 'off', icon: Sparkles },
                     { id: 'local', label: 'Local ASR & VibeVoice', status: transcriptionProvider === 'local-asr' || transcriptionProvider === 'vibevoice' ? 'Default' : localAsrPath ? 'Set up' : 'Not set up', tone: transcriptionProvider === 'local-asr' || transcriptionProvider === 'vibevoice' ? 'ok' : 'off', icon: Cpu },
-                    { id: 'live', label: 'Live transcription', status: 'Gemini Live', tone: 'off', icon: Radio }
+                    { id: 'live', label: 'Live transcription', status: liveName, tone: 'off', icon: Radio }
                   ]}
                 >
                 <div className="space-y-4">
@@ -1439,60 +1551,7 @@ export function Settings({
                 </section>
                 )}
 
-                {transcriptionPane === 'live' && (
-                <>
-                {/*
-                  Live transcription speaker channel. The device sends two
-                  channels and the Live API does no diarization, so which channel
-                  is the microphone IS the speaker attribution. Nothing documents
-                  which one it is, so the app measures it on the first ten seconds
-                  of speech; this is the override for when that measurement is
-                  wrong or cannot separate the two. Saves on change — it is one
-                  value and it has no partner fields to stay consistent with.
-                */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium">Live microphone channel</p>
-                    <p className="text-xs text-muted-foreground">
-                      Which of the device&apos;s two channels is your microphone, used to label live
-                      turns as you or them. Measured automatically; pin it if the labels come out
-                      swapped.
-                    </p>
-                  </div>
-                  <Select
-                    value={liveMicChannelSetting}
-                    disabled={saving}
-                    onValueChange={async (value) => {
-                      try {
-                        // `null`, not `undefined`: saveConfig deep-merges and
-                        // skips undefined, so "auto" used to leave the old pin
-                        // in place and this control could only ever pin, never
-                        // release. Clearing the measured value too is what makes
-                        // it measure again instead of reusing a bad reading.
-                        await updateConfig('transcription', {
-                          liveMicChannel: value === 'auto' ? null : (Number(value) as 0 | 1),
-                          ...(value === 'auto' ? { liveMicChannelMeasured: null } : {}),
-                        })
-                        setLiveMicChannelSetting(value)
-                        toast.success('Saved', 'Applies to the next live session.')
-                      } catch (error) {
-                        toast.error('Could not save', String(error))
-                      }
-                    }}
-                  >
-                    <SelectTrigger className="w-56" aria-label="Live microphone channel">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">Measure automatically</SelectItem>
-                      <SelectItem value="0">Left channel</SelectItem>
-                      <SelectItem value="1">Right channel</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                </>
-                )}
+                {transcriptionPane === 'live' && liveChannelControl}
 
                 {transcriptionPane !== 'live' && <><AudioExecutionSettings provider={transcriptionProvider} /><RemoteDiarizationSettings /><DiarizationCpuShare /></>}
                 {transcriptionPane !== 'live' && (
@@ -1671,7 +1730,6 @@ export function Settings({
             </Card>
             )}
 
-            <ModelHostSettings />
             </>
           )}
 
@@ -2111,7 +2169,10 @@ export function Settings({
 
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">
-      <SettingsNav active={section} onSelect={(id) => onSectionChange?.(id)} />
+      <SettingsNav active={section} onSelect={(id) => {
+        if (!onTabChange && id === 'processing') setProcessingTab('Tasks')
+        onSectionChange?.(id)
+      }} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">{pageBody}</div>
     </div>
   )
@@ -2132,7 +2193,14 @@ function SettingsPage() {
   }, [legacy, navigate])
 
   const active = legacy ?? (isSettingsSectionId(section) ? section : DEFAULT_SETTINGS_SECTION)
-  return <Settings section={active} onSectionChange={(id) => navigate(`/settings/${id}`)} />
+  const tab = new URLSearchParams(location.search).get('tab')
+  return <Settings section={active}
+    selectedTab={tab === 'activity' ? 'Activity' : tab === 'computers' ? 'Computers' : tab === 'live' ? 'Live audio' : 'Tasks'}
+    onTabChange={next => navigate('/settings/processing' + (next === 'Tasks' ? '' :
+      next === 'Computers' ? '?tab=computers' : next === 'Activity' ? '?tab=activity' : '?tab=live'))}
+    onSectionChange={(id) => navigate(`/settings/${id}`)}
+    onSimulateRule={() => navigate('/settings/transcription?focus=simulation')}
+    focusSimulation={new URLSearchParams(location.search).get('focus') === 'simulation'} />
 }
 
 export default SettingsPage

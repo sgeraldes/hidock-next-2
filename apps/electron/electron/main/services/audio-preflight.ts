@@ -23,7 +23,7 @@ export interface AudioPreflightReport {
   nonSilentRatio: number
   meanVolumeDb: number | null
   maxVolumeDb: number | null
-  silenceThresholdDb: number
+  silenceThresholdDb: number | null
   minimumSilenceSeconds: number
   activityIntervals: AudioActivityInterval[]
   reasonCodes: string[]

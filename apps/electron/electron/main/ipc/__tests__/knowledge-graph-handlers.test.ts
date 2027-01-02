@@ -2,7 +2,7 @@
  * Tests for knowledge-graph-handlers.ts
  *
  * Mocks the service layer and verifies:
- * - All 7 channels are registered
+ * - The graph channels are registered
  * - Handlers return { success, data } on success
  * - Handlers return { success: false, error } on failure
  * - graph:ingestFolder rejects path traversal
@@ -23,6 +23,7 @@ vi.mock('electron', () => ({
 vi.mock('../../services/knowledge-graph-service', () => ({
   queryStats: vi.fn(),
   ingestFromDbTranscripts: vi.fn(),
+  ingestFromRecording: vi.fn(),
   ingestFromFolder: vi.fn(),
   queryTopAttendees: vi.fn(),
   queryTopSkill: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('../../services/knowledge-graph-service', () => ({
 import {
   queryStats,
   ingestFromDbTranscripts,
+  ingestFromRecording,
   ingestFromFolder,
   queryTopAttendees,
   queryTopSkill,
@@ -57,10 +59,11 @@ describe('knowledge-graph IPC handlers', () => {
   // -------------------------------------------------------------------------
   // Registration
   // -------------------------------------------------------------------------
-  it('registers all 7 channels', () => {
+  it('registers the graph channels', () => {
     const expectedChannels = [
       'graph:stats',
       'graph:ingestAll',
+      'graph:ingestRecording',
       'graph:ingestFolder',
       'graph:topAttendees',
       'graph:topSkill',
@@ -128,6 +131,51 @@ describe('knowledge-graph IPC handlers', () => {
       const result = await handlers['graph:ingestAll']({})
       expect(result.success).toBe(false)
       expect(result.error).toContain('No AI provider configured')
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // graph:ingestRecording
+  // -------------------------------------------------------------------------
+  describe('graph:ingestRecording', () => {
+    it.each([undefined, null, '', '   ', { id: 'recording-1' }, 'x'.repeat(201)])(
+      'rejects invalid recording ID %j before calling a service',
+      async recordingId => {
+        const result = await handlers['graph:ingestRecording']({}, recordingId)
+        expect(result).toEqual({ success: false, error: 'Select a recording to extract its knowledge graph.' })
+        expect(ingestFromRecording).not.toHaveBeenCalled()
+        expect(ingestFromDbTranscripts).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each([
+      { ingested: 1, skipped: 0, missing: 0 },
+      { ingested: 0, skipped: 1, missing: 0 },
+      { ingested: 0, skipped: 0, missing: 1 }
+    ])('reports directed ingest counts $ingested/$skipped/$missing', async ({ ingested, skipped, missing }) => {
+      vi.mocked(ingestFromRecording).mockResolvedValueOnce({ ingested, skipped, errors: [] })
+      const result = await handlers['graph:ingestRecording']({}, 'recording-1')
+      expect(result).toEqual({ success: true, data: { ingested, skipped, missing } })
+      expect(ingestFromRecording).toHaveBeenCalledExactlyOnceWith('recording-1')
+      expect(ingestFromDbTranscripts).not.toHaveBeenCalled()
+    })
+
+    it('reports a transcript extraction error even when the service resolves', async () => {
+      vi.mocked(ingestFromRecording).mockResolvedValueOnce({
+        ingested: 0,
+        skipped: 0,
+        errors: [{ transcriptId: 'transcript-1', error: 'Paired Model Host is unavailable.' }]
+      })
+      expect(await handlers['graph:ingestRecording']({}, 'recording-1')).toEqual({
+        success: false,
+        error: 'Paired Model Host is unavailable.'
+      })
+    })
+
+    it('reports a required routing change when the service rejects', async () => {
+      const error = 'Select Paired Model Host for knowledge graph extraction first.'
+      vi.mocked(ingestFromRecording).mockRejectedValueOnce(new Error(error))
+      expect(await handlers['graph:ingestRecording']({}, 'recording-1')).toEqual({ success: false, error })
     })
   })
 

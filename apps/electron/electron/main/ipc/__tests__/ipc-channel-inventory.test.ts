@@ -174,6 +174,7 @@ describe('IPC channel registrar inventory', () => {
     const jensenReads = jensenTeardown.filter((c) => /^jensen:(is|get)/.test(c))
     expect(jensenReads.sort()).toEqual([
       'jensen:getAudioDiagnostics',
+      'jensen:getLiveAudioStatus',
       'jensen:getModel',
       'jensen:getRecordingCapabilities',
       'jensen:getRecordingProfile',

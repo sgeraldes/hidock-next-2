@@ -49,6 +49,7 @@ const fakeDb = vi.hoisted(() => ({
 }))
 
 vi.mock('../database', () => ({
+  queryOne: vi.fn(),
   runMany: (sql: string, rows: unknown[][]) => { for (const row of rows) fakeDb.run(sql, row) },
   getDatabase: () => fakeDb,
   // Round-6 — { ids, failClosed } shape.

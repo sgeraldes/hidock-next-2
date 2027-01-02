@@ -674,11 +674,11 @@ describe('SourceReader — timeline backfill', () => {
 })
 
 
-it('failed transcription shows the stored reason and Retry without idle Stop', () => {
+it('failed transcription offers recovery and Retry without idle Stop', () => {
   useUIStore.setState({ currentlyPlayingId: 'rec-1', isPlaying: false })
   render(<SourceReader recording={makeRecording({ transcriptionStatus: 'error', transcriptionError: 'Provider timed out' } as never)} isPlaying onPlay={vi.fn()} onStop={vi.fn()} onTranscribe={vi.fn()} />)
   expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
-  expect(screen.getByText('Failed: Provider timed out')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Resolve transcription' })).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
 })
 it('keeps low-confidence manual suggestions including the 48 percent best match with usable transcript', async () => {

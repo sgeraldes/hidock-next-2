@@ -197,6 +197,42 @@ describe('Brains IPC Handlers', () => {
     expect(replaceConfigSection).not.toHaveBeenCalled()
   })
 
+  it('binds the paired Model Host for explicit graph extraction without changing the default', async () => {
+    generationProfile.mockResolvedValueOnce({ modelVersion: 'measured-version' })
+    await expect(handlers['brains:setTaskRouting']({}, { task: 'graphExtract', id: 'model-host-generate' }))
+      .resolves.toEqual({ success: true })
+    expect(replaceConfigSection).toHaveBeenCalledExactlyOnceWith('brains', expect.objectContaining({
+      taskRouting: { graphExtract: 'model-host-generate' },
+      defaultBrain: CONFIG_BRAINS.defaultBrain,
+      enabled: expect.objectContaining({ 'model-host-generate': true }),
+      modelHostGeneration: { modelVersion: 'measured-version' }
+    }))
+    expect(backfill).not.toHaveBeenCalled()
+  })
+
+  it.each(['gemini-api', 'model-host-embed', 'ollama', undefined])(
+    'rejects graph extraction route %s before any capability check or write',
+    async id => {
+      await expect(handlers['brains:setTaskRouting']({}, { task: 'graphExtract', id }))
+        .rejects.toThrow('Select Paired Model Host or clear')
+      expect(generationProfile).not.toHaveBeenCalled()
+      expect(remoteSpace).not.toHaveBeenCalled()
+      expect(replaceConfigSection).not.toHaveBeenCalled()
+    }
+  )
+
+  it('clears the explicit graph extraction route while preserving other task routes', async () => {
+    vi.mocked(getConfig).mockReturnValue({
+      brains: { ...CONFIG_BRAINS, taskRouting: { chat: 'ollama', graphExtract: 'model-host-generate' } }
+    } as any)
+    await expect(handlers['brains:setTaskRouting']({}, { task: 'graphExtract', id: null }))
+      .resolves.toEqual({ success: true })
+    expect(replaceConfigSection).toHaveBeenCalledExactlyOnceWith('brains', expect.objectContaining({
+      taskRouting: { chat: 'ollama' }
+    }))
+    expect(generationProfile).not.toHaveBeenCalled()
+  })
+
   it('registers all eight brains:* channels', () => {
     for (const ch of [
       'brains:list',

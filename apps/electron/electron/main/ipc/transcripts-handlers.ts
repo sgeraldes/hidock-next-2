@@ -5,6 +5,7 @@
  * so a transcript can render real identities. Uses the Result pattern.
  */
 
+import { isIncrementalSearchRefreshEnabled } from '../services/search-refresh-policy'
 import { ipcMain } from 'electron'
 import { z } from 'zod'
 import {
@@ -182,11 +183,11 @@ function safeErrorMessage(err: unknown): string {
 }
 
 /**
- * Index the saved text. With onlyIfCurrent, nothing is generated or written
+ * Index the saved text. Nothing is generated or written
  * once a newer save changed the transcript, so search never keeps chunks of
  * replaced text (CodeRabbit review of #195).
  */
-async function indexCorrectedTranscript(recordingId: string, fullText: string, onlyIfCurrent = false): Promise<number> {
+async function indexCorrectedTranscript(recordingId: string, fullText: string, explicitRefresh = false): Promise<number> {
   const recording = getRecordingById(recordingId)
   if (!recording || !isRecordingEligible(recordingId)) throw new Error('Recording is no longer available')
 
@@ -200,8 +201,9 @@ async function indexCorrectedTranscript(recordingId: string, fullText: string, o
     recordingId,
     timestamp: recording.date_recorded ?? recording.created_at,
     subject: meeting?.subject ?? undefined,
-    shouldGenerate: () => isRecordingEligible(recordingId) && (!onlyIfCurrent || isCurrent()),
-    shouldPersist: () => isRecordingEligible(recordingId) && (!onlyIfCurrent || isCurrent())
+    explicitRefresh,
+    shouldGenerate: () => isRecordingEligible(recordingId) && isCurrent(),
+    shouldPersist: () => isRecordingEligible(recordingId) && isCurrent()
   })
   return indexedChunks
 }
@@ -293,7 +295,7 @@ async function saveTimingSegments(
     console.warn('[TranscriptTiming] Saved; the timing check could not run again:', safeErrorMessage(err))
   }
   try {
-    await indexCorrectedTranscript(recordingId, fullText, true)
+    await indexCorrectedTranscript(recordingId, fullText)
   } catch (err) {
     console.warn(`[TranscriptTiming] Saved ${recordingId}; RAG reindex pending:`, safeErrorMessage(err))
   }
@@ -422,9 +424,9 @@ export function registerTranscriptsHandlers(): void {
     if (!parsed.success) return error('VALIDATION_ERROR', 'Invalid summary retry request', parsed.error.format())
     try {
       if (!isRecordingEligible(parsed.data.recordingId)) return error('NOT_FOUND', 'Recording is not available for a summary')
-      return success({ written: await retrySummary(parsed.data.recordingId) })
+      return success({ written: await retrySummary(parsed.data.recordingId, true) })
     } catch (err) {
-      return error('INTERNAL_ERROR', err instanceof Error ? err.message : 'Summary retry failed', err)
+      return error('INTERNAL_ERROR', err instanceof Error ? err.message : 'Summary retry failed')
     }
   })
 
@@ -579,7 +581,8 @@ export function registerTranscriptsHandlers(): void {
         let ragStatus: TranscriptEditResult['ragStatus'] = 'indexed'
         let ragError: string | undefined
         try {
-          indexedChunks = await indexCorrectedTranscript(recordingId, fullText)
+          if (!isIncrementalSearchRefreshEnabled()) ragStatus = 'pending'
+          else indexedChunks = await indexCorrectedTranscript(recordingId, fullText)
         } catch (err) {
           ragStatus = 'pending'
           ragError = safeErrorMessage(err)
@@ -636,7 +639,7 @@ export function registerTranscriptsHandlers(): void {
         if (!transcript?.full_text.trim()) return error('NOT_FOUND', 'Transcript not found')
 
         // Replace changed chunks only after their new vectors exist; preserve other providers.
-        const indexedChunks = await indexCorrectedTranscript(recordingId, transcript.full_text)
+        const indexedChunks = await indexCorrectedTranscript(recordingId, transcript.full_text, true)
         return success({ indexedChunks })
       } catch (err) {
         const message = safeErrorMessage(err)

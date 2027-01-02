@@ -53,6 +53,8 @@ export interface ClassifiedError {
   retryAfterSeconds?: number
   /** Whether a later engine in the chain could still succeed. */
   nextEngineMayHelp: boolean
+  /** A retained or inconclusive probe must not be submitted again automatically. */
+  sameEngineMayRetry?: boolean
 }
 
 const PAYMENT_REFUSAL = new RegExp([
@@ -62,12 +64,12 @@ const PAYMENT_REFUSAL = new RegExp([
   'credit balance (?:is )?(?:depleted|exhausted)',
 ].join('|'), 'i')
 
-const RULES: Array<{ test: RegExp; class: TranscriptionErrorClass }> = [
+const RULES: Array<{ test: RegExp; class: TranscriptionErrorClass; retryForbidden?: boolean }> = [
   { test: /cancell?ed|became ineligible|no longer eligible|TranscriptionCancelled/i, class: 'cancelled' },
   { test: /Recording not found|no local file|Recording file not found|personal, deleted|is not eligible/i, class: 'recording' },
   // Billing exhaustion can also carry RESOURCE_EXHAUSTED. It is not a
   // temporary rate limit and waiting cannot restore prepaid credits.
-  { test: PAYMENT_REFUSAL, class: 'credentials' },
+  { test: PAYMENT_REFUSAL, class: 'credentials', retryForbidden: true },
   { test: /\b429\b|rate limit|quota|RESOURCE_EXHAUSTED|too many requests/i, class: 'quota' },
   { test: /API key not configured|API key not valid|invalid api key|PERMISSION_DENIED|\b401\b|\b403\b|billing|credit/i, class: 'credentials' },
   { test: /not advertised the selected ASR engine|Pair (a|with the) (remote worker|model host)|runner not found|failed to spawn|No module named|ECONNREFUSED|stepped aside|step-aside|host (is )?(paused|unavailable)|Remote transcription requires HTTPS/i, class: 'unavailable' },
@@ -83,8 +85,35 @@ const NEXT_ENGINE_MAY_HELP: Record<TranscriptionErrorClass, boolean> = {
 
 /** Classify an error or message from any engine. Unknown errors may still try the next engine. */
 export function classifyTranscriptionError(error: unknown): ClassifiedError {
+  const visited = new Set<unknown>()
+  let current = error
+  let retryForbidden = false
+  let remoteJobNeedsReconciliation: boolean | undefined
+  for (let depth = 0; depth < 16 && current && typeof current === 'object' && !visited.has(current); depth++) {
+    visited.add(current)
+    const tagged = current as {
+      automaticRetryAllowed?: unknown; message?: unknown; cause?: unknown; remoteJobNeedsReconciliation?: unknown
+    }
+    if (typeof tagged.remoteJobNeedsReconciliation === 'boolean') {
+      remoteJobNeedsReconciliation = (remoteJobNeedsReconciliation ?? false) || tagged.remoteJobNeedsReconciliation
+    }
+    if (tagged.automaticRetryAllowed === false ||
+        (typeof tagged.message === 'string' && /\bautomatic (?:audio )?retry disabled\b/i.test(tagged.message))) retryForbidden = true
+    current = tagged.cause
+  }
   const message = error instanceof Error ? error.message : String(error ?? '')
+  // Older clients stored a generic 404 with no evidence about the request
+  // that failed. Treat it as unresolved rather than retrying blindly.
+  if (remoteJobNeedsReconciliation === undefined && /Remote worker HTTP 404\b/i.test(message)) {
+    remoteJobNeedsReconciliation = true
+  }
+  if (remoteJobNeedsReconciliation !== undefined) return {
+    class: remoteJobNeedsReconciliation ? 'recording' : 'input',
+    nextEngineMayHelp: !remoteJobNeedsReconciliation, sameEngineMayRetry: false
+  }
+  if (/\bautomatic (?:audio )?retry disabled\b/i.test(message)) retryForbidden = true
   const rule = RULES.find((r) => r.test.test(message))
+  if (rule?.retryForbidden) retryForbidden = true
   const errorClass = rule?.class ?? 'unknown'
   // "retry in 52s", "1m30s" or a daily quota's "18h17m50s"; a bare Retry-After is seconds.
   const header = /retry[- ]after[: ]+(\d+)/i.exec(message)
@@ -93,6 +122,7 @@ export function classifyTranscriptionError(error: unknown): ClassifiedError {
     class: errorClass,
     ...(wait !== null ? { retryAfterSeconds: Math.ceil(wait) } : {}),
     nextEngineMayHelp: NEXT_ENGINE_MAY_HELP[errorClass],
+    ...(retryForbidden ? { sameEngineMayRetry: false } : {}),
   }
 }
 
@@ -122,6 +152,7 @@ export function nextRetry(
   attempt: number,
   policy: RetryPolicy = DEFAULT_RETRY_POLICY
 ): { retry: boolean; waitSeconds: number } {
+  if (classified.sameEngineMayRetry === false) return { retry: false, waitSeconds: 0 }
   const allowed = policy.retries[classified.class] ?? 0
   if (attempt > allowed) return { retry: false, waitSeconds: 0 }
   const fallback = policy.backoffSeconds[Math.min(attempt - 1, policy.backoffSeconds.length - 1)] ?? 30
@@ -132,4 +163,18 @@ export function nextRetry(
   }
   const waitSeconds = Math.min(policy.maxWaitSeconds, classified.retryAfterSeconds != null ? classified.retryAfterSeconds + 2 : fallback)
   return { retry: true, waitSeconds }
+}
+
+/** A deadline leaves the remote outcome unknown. It does not authorize a different destination. */
+export function isProcessingTimeout(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  while (error && !seen.has(error)) {
+    seen.add(error)
+    const detail = error as { name?: string; code?: string; message?: string; cause?: unknown }
+    if (detail.name === 'TimeoutError' || detail.name === 'AbortError' ||
+      /\b(?:ETIMEDOUT|ECONNABORTED|ECONN_TIMEDOUT|[A-Z_]+_TIMEOUT|time[ds]?\s*out|timeout)\b/i
+        .test([detail.code, typeof error === 'string' ? error : detail.message].join(' '))) return true
+    error = detail.cause
+  }
+  return false
 }

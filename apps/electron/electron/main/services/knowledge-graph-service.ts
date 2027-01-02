@@ -3,17 +3,20 @@
  *
  * Provides:
  * - Singleton KnowledgeGraphStore backed by the app's SQLite database
- * - LlmExtractor that uses @hidock/ai-providers complete()
+ * - Extracts through Gemini or an explicitly selected paired Model Host
  * - Incremental ingestion from DB transcripts and from a folder of .txt/.md files
  * - Thin query wrappers for IPC handlers
  */
 
-import { resolve, basename, extname } from 'path'
+import { resolve, basename, extname, join } from 'path'
 import { readdirSync, readFileSync, existsSync, statSync } from 'fs'
+import { app } from 'electron'
 import {
   KnowledgeGraphStore,
-  extractGraphFromTranscript,
+  buildGraphExtractionPrompt,
   ingestExtraction,
+  mergeGraphExtractionParts,
+  parseGraphExtractionOutput,
   topAttendeesForProjectOrTopic,
   topSkillDemonstrators,
   personProfile,
@@ -36,6 +39,8 @@ import {
 } from '@hidock/knowledge-graph'
 import type {
   GraphDb,
+  ExtractionMeta,
+  ExtractionResult,
   LlmExtractor,
   PersonResolver,
   AttendeeResult,
@@ -49,7 +54,8 @@ import type {
 import { complete } from '@hidock/ai-providers'
 import { withCallRecord } from './pipeline/track-call'
 import { mainThreadBudget, yieldToEventLoop } from './event-loop'
-import { providerCheckpoints } from './provider-checkpoints'
+import { PROVIDER_CHECKPOINT_PENDING, providerCheckpoints } from './provider-checkpoints'
+import { checkpointStage, stageFingerprint } from './stage-checkpoints'
 import { inProcessingRunScope } from './processing-run-scope'
 import {
   run,
@@ -89,6 +95,22 @@ import type { Contact, Project, IdentitySuggestion, AcceptSuggestionResult, Merg
 import { getEventBus } from './event-bus'
 import { resolveContact } from './entity-resolver'
 import { getGraphProviderConfig } from './ai-provider-config'
+import { getConfig } from './config'
+import { managedGenerationOptionIdentity, readProcessingTaskSettings } from '../../../src/shared/processing-task-settings'
+import { ModelHostGenerateBrain, ModelHostGenerationError, readRemoteGenerationCapability } from './brains/model-host-generate-brain'
+import type { GenerationBinding, GenerationSelection } from '../../../src/shared/generation-profiles'
+import { generationSelectionCurrent, generationTaskIntent } from './generation-task-policy'
+import { resolveGenerationTaskSelection } from './generation-task-route'
+import { managedMeetingMessageBytes, planManagedMeeting, type ManagedSourcePart } from './managed-meeting-context'
+import { CredentialRefusals, credentialFingerprint, fileRefusalStore } from './transcription-engine-wait'
+
+const GOOGLE_GRAPH_BILLING = 'google:graph-extract'
+const GOOGLE_GRAPH_BILLING_ERROR =
+  'Google graph extraction received HTTP 402 Payment Required. Restore Google API credit or update the Gemini API key.'
+const GOOGLE_GRAPH_CREDENTIAL_CHANGED = 'The Gemini API key changed. Retry graph extraction with the current key.'
+const graphCredentialRefusals = new CredentialRefusals(
+  undefined, fileRefusalStore(() => join(app.getPath('userData'), 'graph-credential-refusals.json'))
+)
 
 // ---------------------------------------------------------------------------
 // GraphDb adapter — bridges the app's database exports to the GraphDb interface
@@ -219,23 +241,360 @@ interface TranscriptRow {
 export interface IngestResult {
   ingested: number
   skipped: number
-  errors: Array<{ transcriptId: string; error: string }>
+  errors: Array<{ transcriptId: string; error: string; hostFailure?: ModelHostGenerationError['reason'] }>
 }
 
-/**
- * The extractor of one transcript or file: the completion of the configured provider, with one ledger row for the
- * call. Built per source so the row names its recording; what the call throws still reaches the ingest loop, which
- * keeps the error for that transcript.
- */
-function trackedExtractor(providerConfig: Parameters<typeof complete>[1], recordingId: string | null): LlmExtractor {
-  return (prompt: string) => {
-    const request = () => withCallRecord({ step: 'graph-extract', recordingId, route: 'direct:ai-sdk' },
-      () => complete(prompt, providerConfig))
-    return recordingId
-      ? providerCheckpoints(recordingId, undefined, () => isRecordingGraphIngestable(recordingId)).execute(
-          JSON.stringify(['graph-extract-v1', providerConfig.provider, providerConfig.model, prompt]), request)
-      : request()
+type GraphTaskSettings = ReturnType<typeof readProcessingTaskSettings<'graph'>>
+
+function graphOutputIdentity(settings: GraphTaskSettings): string {
+  return JSON.stringify([settings.entities, settings.relationships, settings.evidence])
+}
+
+function graphPrompt(source: string, meta: ExtractionMeta, settings: GraphTaskSettings,
+  shape?: { correctShape?: boolean; invalidField?: string }): string {
+  const guidance = [
+    settings.entities === 'people-projects' ? 'Return people and projects only, with no inferred attributes. Return [] for every other category.' : '',
+    settings.evidence === 'quotes' ? 'Use exact wording from the transcript for every returned string. Omit any person, project, fact or relationship that cannot be sourced to exact text.' : '',
+    settings.relationships === 'explicit' ? 'Quote directly stated decisions, risks and assignments using exact transcript wording. Include the named owner in the assignment excerpt, and exclude implied next steps and inferred skills.' : '',
+  ].filter(Boolean)
+  const prompt = buildGraphExtractionPrompt(source, meta, shape)
+  return guidance.length ? prompt + '\n' + guidance.join('\n') : prompt
+}
+
+function graphOutputRestricted(settings: GraphTaskSettings): boolean {
+  return settings.entities === 'people-projects' || settings.relationships === 'explicit' || settings.evidence === 'quotes'
+}
+
+function applyGraphOutput(extraction: ExtractionResult, source: string, settings: GraphTaskSettings): ExtractionResult {
+  const requireQuotes = settings.evidence === 'quotes'
+  const directOnly = settings.relationships === 'explicit'
+  const spoken = (text: string) => text.trim().length > 0 && source.includes(text.trim())
+  const admissible = (text: string) => !requireQuotes || spoken(text)
+  const people = extraction.people.filter(entity => admissible(entity.name)).map(entity =>
+    directOnly || settings.entities === 'people-projects' ? { name: entity.name }
+      : { ...entity, ...(entity.skills ? { skills: entity.skills.filter(admissible) } : {}) })
+  const projects = extraction.projects.filter(admissible)
+  if (settings.entities === 'people-projects') {
+    return { people, projects, topics: [], decisions: [], action_items: [], risks: [], next_steps: [] }
   }
+  if (!requireQuotes && !directOnly) return extraction
+  const grounded = (text: string) => !(requireQuotes || directOnly) || spoken(text)
+  return {
+    people, projects, topics: extraction.topics.filter(admissible),
+    decisions: extraction.decisions.filter(grounded),
+    action_items: extraction.action_items.filter(item => grounded(item.text)).map(item =>
+      item.owner && !item.text.toLowerCase().includes(item.owner.toLowerCase()) ? { text: item.text } : item),
+    risks: extraction.risks.filter(risk => grounded(risk.text)).map(risk =>
+      risk.raised_by && !risk.text.toLowerCase().includes(risk.raised_by.toLowerCase()) ? { text: risk.text } : risk),
+    next_steps: extraction.next_steps.filter(grounded),
+  }
+}
+
+interface GraphExtractionSelection {
+  settings: GraphTaskSettings
+  provider: string
+  model: string
+  isCurrent: () => boolean
+}
+
+type ManagedGraphExtractionRoute = GraphExtractionSelection & {
+  execution: 'provider-managed'
+  brain: ModelHostGenerateBrain
+  hostFingerprint: string
+  binding?: GenerationBinding
+  selection?: GenerationSelection
+}
+
+type CloudGraphExtractionRoute = GraphExtractionSelection & {
+  execution: 'cloud'
+  generate: LlmExtractor
+  billingFingerprint: string | null
+  isCurrentCredential: () => boolean
+}
+
+type GraphExtractionRoute = ManagedGraphExtractionRoute | CloudGraphExtractionRoute
+
+function isGraphObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isGraphText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isGraphTextList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isGraphText)
+}
+
+function isGraphEntityList(value: unknown,
+  isValidItem: (item: Record<string, unknown>) => boolean): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.every(item => isGraphObject(item) && isValidItem(item))
+}
+
+const managedGraphFieldValidators = {
+  topics: isGraphTextList,
+  projects: isGraphTextList,
+  decisions: isGraphTextList,
+  action_items: value => isGraphEntityList(value, item => isGraphText(item.text)
+    && (item.owner === undefined || item.owner === null || typeof item.owner === 'string')),
+  risks: value => isGraphEntityList(value, risk => isGraphText(risk.text)
+    && (risk.raised_by === undefined || risk.raised_by === null || typeof risk.raised_by === 'string')),
+  next_steps: isGraphTextList,
+} satisfies Record<Exclude<keyof ExtractionResult, 'people'>, (value: unknown) => boolean>
+
+function describeInvalidPeopleShape(people: unknown): string | undefined {
+  if (!Array.isArray(people)) return 'expected an array of person objects'
+  for (const person of people) {
+    if (!isGraphObject(person)) return 'expected a person object'
+    if (!isGraphText(person.name)) return 'expected a nonempty person name'
+    if (person.skills !== undefined && !isGraphTextList(person.skills)) {
+      return 'expected skills to be omitted or an array of nonempty strings'
+    }
+  }
+  return undefined
+}
+
+class ManagedGraphShapeError extends Error {
+  constructor(readonly field: string, detail?: string) {
+    const message = `Model Host graph extraction returned an invalid result (${field}).`
+    super(detail ? `${message} ${detail}.` : message)
+  }
+}
+
+function validateModelHostExtraction(text: string, allowPersonNames = false): string {
+  let extraction: unknown
+  try {
+    extraction = JSON.parse(text)
+  } catch {
+    throw new Error('Model Host graph extraction returned invalid JSON.')
+  }
+  if (!isGraphObject(extraction)) {
+    throw new ManagedGraphShapeError('object')
+  }
+
+  // The shared parser defaults omitted categories to empty. Validate supplied categories first.
+  let normalizedPeople: Array<Record<string, unknown>> | undefined
+  if (Object.hasOwn(extraction, 'people')) {
+    const people = extraction.people
+    if (allowPersonNames && Array.isArray(people) && people.some(isGraphText)) {
+      normalizedPeople = people.map(person => isGraphText(person) ? { name: person } : person)
+    }
+    const detail = describeInvalidPeopleShape(normalizedPeople ?? people)
+    if (detail) throw new ManagedGraphShapeError('people', detail)
+  }
+  for (const [field, validate] of Object.entries(managedGraphFieldValidators)) {
+    if (Object.hasOwn(extraction, field) && !validate(extraction[field])) {
+      throw new ManagedGraphShapeError(field)
+    }
+  }
+  return normalizedPeople ? JSON.stringify({ ...extraction, people: normalizedPeople }) : text
+}
+
+function graphTaskDisabled(): boolean {
+  return readProcessingTaskSettings(getConfig().processingTasks, 'graph').modelSelection === 'off'
+}
+
+async function graphExtractionRoute(): Promise<GraphExtractionRoute> {
+  if (graphTaskDisabled()) throw new Error('Knowledge graph extraction is off in Processing settings.')
+  const selection = await resolveGenerationTaskSelection('graphExtract')
+  const { brains, transcription, processingTasks } = getConfig()
+  const binding = selection?.binding
+  const settings = readProcessingTaskSettings(processingTasks, 'graph')
+  const sameOutput = () => graphOutputIdentity(readProcessingTaskSettings(getConfig().processingTasks, 'graph')) === graphOutputIdentity(settings)
+  const selected = binding ? 'model-host-generate' : brains?.taskRouting?.graphExtract
+  if (selected === 'model-host-generate') {
+    const version = binding?.modelVersion ?? brains.modelHostGeneration?.modelVersion
+    if ((!binding && !brains.enabled?.[selected]) || !version) throw new Error('Enable and bind Model Host generation for knowledge graph extraction.')
+    const { modelHostUrl, modelHostToken, modelHostCertificatePem } = transcription
+    const optionIdentity = binding ? managedGenerationOptionIdentity(processingTasks, 'graph') : []
+    return {
+      provider: selected, model: binding?.model ?? version, execution: 'provider-managed', binding, selection, settings,
+      brain: new ModelHostGenerateBrain(),
+      hostFingerprint: stageFingerprint(modelHostUrl, modelHostCertificatePem, ...optionIdentity),
+      isCurrent: () => {
+        const latest = getConfig()
+        const { brains: current, transcription: connection, processingTasks } = latest
+        if (graphTaskDisabled() || !sameOutput()) return false
+        const sameRoute = selection ? generationSelectionCurrent(latest, selection) :
+          generationTaskIntent(latest, 'graphExtract').kind === 'inherit' && current?.taskRouting?.graphExtract === selected &&
+            current.enabled?.[selected] === true && current.modelHostGeneration?.modelVersion === version
+        return Boolean(sameRoute) && (!binding || optionIdentity.join('|') === managedGenerationOptionIdentity(processingTasks, 'graph').join('|')) &&
+          connection.modelHostUrl === modelHostUrl && connection.modelHostToken === modelHostToken
+          && connection.modelHostCertificatePem === modelHostCertificatePem
+      },
+    }
+  }
+  if (selected !== undefined) throw new Error('Unsupported knowledge graph extraction provider.')
+  const config = getGraphProviderConfig()
+  if (!config) throw new Error('No AI provider configured. Please set a provider API key in Settings.')
+  const apiKey = config.provider === 'google' ? config.apiKey : undefined
+  return {
+    provider: config.provider, model: config.model, execution: 'cloud', settings,
+    billingFingerprint: credentialFingerprint(apiKey),
+    isCurrent: () => sameOutput() && generationTaskIntent(getConfig(), 'graphExtract').kind === 'inherit' &&
+      getConfig().brains?.taskRouting?.graphExtract === undefined,
+    isCurrentCredential: () => {
+      if (!apiKey) return true
+      const current = getGraphProviderConfig()
+      return current?.provider === 'google' && current.apiKey === apiKey
+    },
+    generate: prompt => complete(prompt, config)
+  }
+}
+
+function isGoogleBillingRefusal(error: unknown): boolean {
+  const response = error as { status?: unknown; statusCode?: unknown } | null
+  const status = response?.status ?? response?.statusCode
+  const message = error instanceof Error ? error.message : String(error)
+  if (/interrupted after output began/i.test(message)) return false
+  return status === 402 || (status === undefined && /\[402 Payment Required\]/i.test(message))
+}
+
+function prepareCloudGraphExtraction(
+  route: CloudGraphExtractionRoute, recordingId: string | null, transcript: string, meta: ExtractionMeta
+) {
+  const shouldGenerate = () => route.isCurrent() && (!recordingId || isRecordingGraphIngestable(recordingId))
+  const assertCurrent = () => {
+    if (!shouldGenerate()) throw new Error('Graph extraction selection or source eligibility changed.')
+  }
+  assertCurrent()
+  const prompt = graphPrompt(transcript, meta, route.settings)
+  const key = JSON.stringify(['graph-extract-v1', route.provider, route.model, prompt])
+  const checkpoint = recordingId ? providerCheckpoints(recordingId, undefined, shouldGenerate) : undefined
+  const { billingFingerprint } = route
+  const billingBlocked = () => billingFingerprint &&
+    graphCredentialRefusals.reason(GOOGLE_GRAPH_BILLING, billingFingerprint)
+  const request = () => {
+    assertCurrent()
+    if (!route.isCurrentCredential()) {
+      throw Object.assign(new Error(GOOGLE_GRAPH_CREDENTIAL_CHANGED), { status: 400 })
+    }
+    if (billingBlocked()) throw Object.assign(new Error(GOOGLE_GRAPH_BILLING_ERROR), { status: 402 })
+    return withCallRecord({ step: 'graph-extract', recordingId, route: 'direct:ai-sdk' }, async () => {
+      try {
+        return await route.generate(prompt)
+      } catch (error) {
+        if (!billingFingerprint || !isGoogleBillingRefusal(error)) throw error
+        if (route.isCurrentCredential()) {
+          graphCredentialRefusals.record(GOOGLE_GRAPH_BILLING, billingFingerprint, 'HTTP 402 Payment Required')
+        }
+        throw Object.assign(new Error(GOOGLE_GRAPH_BILLING_ERROR), { status: 402 })
+      }
+    })
+  }
+  return {
+    blockReason: () => {
+      const state = checkpoint?.state(key)
+      if (state === 'pending') return PROVIDER_CHECKPOINT_PENDING
+      if (state === 'received') return null
+      if (!route.isCurrentCredential()) return GOOGLE_GRAPH_CREDENTIAL_CHANGED
+      return billingBlocked() ? GOOGLE_GRAPH_BILLING_ERROR : null
+    },
+    extract: async () => {
+      const result = checkpoint ? await checkpoint.execute(key, request) : await request()
+      if (checkpoint) assertCurrent()
+      return applyGraphOutput(parseGraphExtractionOutput(result), transcript, route.settings)
+    }
+  }
+}
+
+async function extractManagedGraph(
+  route: ManagedGraphExtractionRoute,
+  row: TranscriptRow,
+  meta: ExtractionMeta,
+  isCurrentSource: () => boolean
+): Promise<ExtractionResult> {
+  const shouldGenerate = () => route.isCurrent() && isRecordingGraphIngestable(row.recording_id) && isCurrentSource()
+  const assertCurrent = () => {
+    if (!shouldGenerate()) throw new Error('Graph extraction selection or source eligibility changed.')
+  }
+  assertCurrent()
+  const capability = await readRemoteGenerationCapability(route.binding?.profile)
+  assertCurrent()
+  const version = route.binding?.modelVersion ?? route.model
+  if (capability.modelVersion !== version || (route.binding && capability.model !== route.binding.model)) {
+    throw new Error('Model Host graph extraction model binding changed.')
+  }
+
+  const promptFor = (text: string, correctShape = false, invalidField = '') =>
+    graphPrompt(text, meta, route.settings, { correctShape, invalidField })
+  const { parts, maxOutputTokens } = planManagedMeeting(
+    row.full_text, capability, text => Math.max(
+      managedMeetingMessageBytes(promptFor(text)), managedMeetingMessageBytes(promptFor(text, true))
+    )
+  )
+  const generatePart = (prompt: string, allowPersonNames = false) => withCallRecord({
+    step: 'graph-extract', recordingId: row.recording_id, route: 'direct:model-host-generate'
+  }, async () => {
+    assertCurrent()
+    const response = await route.brain.generate([{ role: 'user', content: prompt }], {
+      model: capability.model, json: true, maxTokens: maxOutputTokens, shouldGenerate,
+      ...(route.selection ? { generationSelection: route.selection } : {})
+    })
+    assertCurrent()
+    if (!response) throw new Error('Model Host graph extraction returned no result.')
+    return validateModelHostExtraction(response, allowPersonNames)
+  })
+  const sourceFingerprint = stageFingerprint(row.id, row.full_text)
+  const extractions: ExtractionResult[] = []
+  const fingerprints: string[] = []
+  const extractPart = async ({ text, start, end }: ManagedSourcePart, depth: number): Promise<ExtractionResult> => {
+    assertCurrent()
+    const prompt = promptFor(text)
+    const fingerprint = stageFingerprint(
+      'managed-graph-part-v1', route.hostFingerprint, capability.model, version,
+      ...(route.binding ? [route.binding.profile] : []),
+      sourceFingerprint, start, end, maxOutputTokens, prompt
+    )
+    fingerprints.push(fingerprint)
+    const output = await checkpointStage<string | { splitAt: number }>(
+      row.recording_id, 'graph-extract', fingerprint, async () => {
+      try {
+        return await generatePart(prompt).catch(error => {
+          if (!(error instanceof ManagedGraphShapeError)) throw error
+          return generatePart(promptFor(text, true, error.field), error.field === 'people')
+        })
+      } catch (error) {
+        if (!(error instanceof ModelHostGenerationError) || error.code !== 'truncated-json' ||
+            depth >= 2 || text.length < 256) throw error
+
+        // Save the split decision before generating children so a restart does
+        // not repeat the known-truncated parent request.
+        const midpoint = Math.floor(text.length / 2)
+        const separator = Math.max(text.lastIndexOf(' ', midpoint), text.lastIndexOf('\n', midpoint))
+        let cut = separator >= midpoint * 0.75 ? separator + 1 : midpoint
+        const nextUnit = text.charCodeAt(cut)
+        if (nextUnit >= 0xdc00 && nextUnit <= 0xdfff) cut--
+        return { splitAt: cut }
+      }
+    }, shouldGenerate)
+    assertCurrent()
+    if (typeof output !== 'string') {
+      const cut = output.splitAt
+      if (!Number.isSafeInteger(cut) || cut <= 0 || cut >= text.length || depth >= 2) {
+        throw new Error('Invalid graph extraction split checkpoint.')
+      }
+      const left = await extractPart({ text: text.slice(0, cut), start, end: start + cut }, depth + 1)
+      const right = await extractPart({ text: text.slice(cut), start: start + cut, end }, depth + 1)
+      return mergeGraphExtractionParts([left, right])
+    }
+    validateModelHostExtraction(output)
+    return applyGraphOutput(parseGraphExtractionOutput(output), text, route.settings)
+  }
+
+  for (const part of parts) extractions.push(await extractPart(part, 0))
+  const extraction = mergeGraphExtractionParts(extractions)
+  if (!graphOutputRestricted(route.settings) && !Object.values(extraction).some(items => items.length > 0)) {
+    // Empty fragments can be legitimate and resumable. If the entire result is
+    // unusable, discard only this plan so an explicit retry can generate again.
+    run(
+      `DELETE FROM stage_checkpoints WHERE recording_id = ? AND stage = 'graph-extract'
+        AND fingerprint IN (${fingerprints.map(() => '?').join(', ')})`,
+      [row.recording_id, ...fingerprints]
+    )
+    throw new Error('Model Host graph extraction returned no entities.')
+  }
+  return extraction
 }
 
 const transcriptsInFlight = new Set<string>()
@@ -246,10 +605,30 @@ export async function ingestFromDbTranscripts(): Promise<IngestResult> {
   return inProcessingRunScope(ingestDbTranscripts, id => failProcessingRun(id, 'Graph ingestion interrupted'))
 }
 
-async function ingestDbTranscripts(): Promise<IngestResult> {
-  const providerConfig = getGraphProviderConfig()
-  if (!providerConfig) {
-    throw new Error('No AI provider configured. Please set a provider API key in Settings.')
+/** The directed pilot has no library-wide scan or Gemini path. */
+export async function ingestFromRecording(recordingId: unknown): Promise<IngestResult> {
+  if (typeof recordingId !== 'string' || !recordingId.trim() || recordingId.length > 200) {
+    throw new Error('A single recording ID is required.')
+  }
+  if (generationTaskIntent(getConfig(), 'graphExtract').kind === 'inherit' &&
+      getConfig().brains?.taskRouting?.graphExtract !== 'model-host-generate') {
+    throw new Error('Select Paired Model Host for knowledge graph extraction first.')
+  }
+  return inProcessingRunScope(() => ingestDbTranscripts(recordingId),
+    id => failProcessingRun(id, 'Graph ingestion interrupted'))
+}
+
+async function ingestDbTranscripts(recordingId?: string): Promise<IngestResult> {
+  if (graphTaskDisabled()) {
+    if (recordingId !== undefined) throw new Error('Knowledge graph extraction is off in Processing settings.')
+    return { ingested: 0, skipped: 0, errors: [] }
+  }
+  const route = await graphExtractionRoute()
+  if (recordingId !== undefined && route.execution !== 'provider-managed') {
+    throw new Error('Directed graph ingestion requires Paired Model Host.')
+  }
+  if (recordingId === undefined && route.execution === 'provider-managed') {
+    throw new Error('Model Host graph extraction requires a recording ID.')
   }
 
   const store = getKnowledgeGraphStore()
@@ -259,16 +638,21 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
   // authoritative gate below still fails closed before any provider sees content.
   const result: IngestResult = { ingested: 0, skipped: 0, errors: [] }
   let rows: Array<{ id: string; recording_id: string }>
-  try {
-    const candidates = getGraphIngestCandidates()
-    rows = candidates.rows
-    result.skipped = candidates.skipped
-  } catch (e) {
-    console.warn('[KnowledgeGraph] Candidate pre-filter unavailable (fresh checks still gate):', e)
-    rows = queryAll<{ id: string; recording_id: string }>(`
+  if (recordingId !== undefined) {
+    rows = queryAll<{ id: string; recording_id: string }>(
+      'SELECT id, recording_id FROM transcripts WHERE recording_id = ?', [recordingId])
+  } else {
+    try {
+      const candidates = getGraphIngestCandidates()
+      rows = candidates.rows
+      result.skipped = candidates.skipped
+    } catch (e) {
+      console.warn('[KnowledgeGraph] Candidate pre-filter unavailable (fresh checks still gate):', e)
+      rows = queryAll<{ id: string; recording_id: string }>(`
       SELECT t.id, t.recording_id FROM transcripts t JOIN recordings r ON r.id = t.recording_id
       WHERE COALESCE(r.personal, 0) = 0 AND r.deleted_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM graph_ingested_transcripts g WHERE g.transcript_id = t.id)`)
+    }
   }
 
   // Shared OrgReconciler timer budget; never suspend a transaction.
@@ -280,6 +664,7 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
     // a run-start snapshot; another pass may already own or have finished it.
     let ownsClaim = false
     let graphRunId: string | undefined
+    let isCurrentManagedSource: (() => boolean) | undefined
     try {
       if (transcriptsInFlight.has(row.id) || queryOne(
         'SELECT transcript_id FROM graph_ingested_transcripts WHERE transcript_id = ?', [row.id]
@@ -302,21 +687,37 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
         LEFT JOIN meetings m ON m.id = r.meeting_id WHERE t.id = ?`, [row.id])
       if (!transcript) { result.skipped++; continue }
       Object.assign(row, transcript)
-      graphRunId = createProcessingRun({ recordingId: row.recording_id, transcriptId: row.id,
-        stage: 'graph-sync', provider: providerConfig.provider, model: providerConfig.model,
-        tool: 'graph-ingest', execution: 'cloud' }).id
       const meta = {
         meetingId: row.meeting_id ?? row.recording_id,
         title: row.subject ?? undefined,
         date: row.date_recorded ?? undefined,
       }
+      const isCurrentSource = () => queryOne<{ id: string }>(
+        'SELECT id FROM transcripts WHERE id = ? AND recording_id = ? AND full_text = ?',
+        [row.id, row.recording_id, row.full_text]
+      ) !== undefined
+      if (route.execution === 'provider-managed') isCurrentManagedSource = isCurrentSource
+      const extractionRequest = route.execution === 'cloud'
+        ? prepareCloudGraphExtraction(route, row.recording_id, row.full_text, meta)
+        : { extract: () => extractManagedGraph(route, row, meta, isCurrentSource) }
+      const blocked = 'blockReason' in extractionRequest ? extractionRequest.blockReason() : null
+      if (blocked) {
+        // Return the existing refusal or unknown outcome without creating another failed run.
+        result.errors.push({ transcriptId: row.id, error: blocked })
+        continue
+      }
+      graphRunId = createProcessingRun({ recordingId: row.recording_id, transcriptId: row.id,
+        stage: 'graph-sync', provider: route.provider, model: route.model,
+        ...(route.execution === 'provider-managed' && route.binding ? { version: route.binding.modelVersion } : {}),
+        tool: 'graph-ingest', execution: route.execution }).id
       // The LLM extraction call stays OUTSIDE the transaction (Codex
       // adversarial review AR-1) — it can take seconds and must not hold a
       // DB transaction open.
-      const extraction = await extractGraphFromTranscript(row.full_text, meta, trackedExtractor(providerConfig, row.recording_id)).finally(async () => {
+      const extraction = await extractionRequest.extract().finally(async () => {
         await yieldToEventLoop()
         checkpoint.reset()
       })
+      if (!route.isCurrent()) throw new Error('Graph extraction selection changed.')
       // F16/spec-002 (AR-1, layer 2 of 2) + F18 (spec-004, Step 6): FINAL
       // eligibility is decided with a FRESH point-read at persistence time,
       // inside the SAME transaction as the graph writes + ingested-marker
@@ -347,6 +748,9 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
           return false
         }
 
+        // A retranscription can reuse the same transcript ID during inference.
+        if (route.execution === 'provider-managed' && (!route.isCurrent() || !isCurrentSource())) return false
+
         // F18 (AR2-4): fresh in-txn marker re-check. The outer "already
         // ingested" pre-check above runs OUTSIDE this transaction, so two
         // overlapping ingest passes can both pass it before either commits.
@@ -360,12 +764,14 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
         )
         if (claimed) return false // lost the race — a concurrent ingest committed first
 
-        ingestExtraction(store, extraction, meta, {
-          now: new Date().toISOString(),
-          resolvePerson: makePersonResolver(row.meeting_id ?? undefined),
-          recordingId: row.recording_id,
-          transcriptId: row.id,
-        })
+        if (!graphOutputRestricted(route.settings) || Object.values(extraction).some(items => items.length > 0)) {
+          ingestExtraction(store, extraction, meta, {
+            now: new Date().toISOString(),
+            resolvePerson: makePersonResolver(row.meeting_id ?? undefined),
+            recordingId: row.recording_id,
+            transcriptId: row.id,
+          })
+        }
 
         // Mark as ingested
         run(
@@ -374,6 +780,17 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
         )
         return true
       })
+      if (ingestedNow && recordingId !== undefined) {
+        try {
+          getEventBus().emitDomainEvent({
+            type: 'graph:ingested',
+            timestamp: new Date().toISOString(),
+            payload: { ingested: 1 },
+          })
+        } catch (e) {
+          console.warn('[KnowledgeGraph] graph:ingested emit failed:', e)
+        }
+      }
       completeProcessingRun(graphRunId, { status: ingestedNow ? 'completed' : 'cancelled',
         outputRefs: { ingested: ingestedNow, transcriptId: row.id } })
       graphRunId = undefined
@@ -389,7 +806,7 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
       // treat the row as a real error (no marker was written, nothing ingested).
       let excluded = false
       try {
-        excluded = !isRecordingGraphIngestable(row.recording_id)
+        excluded = !isRecordingGraphIngestable(row.recording_id) || isCurrentManagedSource?.() === false
       } catch (classifyError) {
         console.warn(
           `[KnowledgeGraph] Eligibility re-check failed for ${row.recording_id} (transcript ${row.id}); failing closed:`,
@@ -398,7 +815,10 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
       }
       if (graphRunId) failProcessingRun(graphRunId, msg, excluded)
       if (excluded) { result.skipped++; continue }
-      result.errors.push({ transcriptId: row.id, error: msg })
+      result.errors.push({
+        transcriptId: row.id, error: msg,
+        ...(e instanceof ModelHostGenerationError ? { hostFailure: e.reason } : {})
+      })
       console.error(`[KnowledgeGraph] Failed to ingest transcript ${row.id}:`, e)
     } finally {
       if (ownsClaim) transcriptsInFlight.delete(row.id)
@@ -407,25 +827,32 @@ async function ingestDbTranscripts(): Promise<IngestResult> {
 
   console.log(`[KnowledgeGraph] Ingested ${result.ingested}; skipped ${result.skipped}; errors ${result.errors.length}`)
 
-  // Bring any legacy name-keyed person nodes onto the contact-id identity.
-  try {
-    const rk = rekeyExistingPersonNodes()
-    if (rk.rekeyed + rk.merged > 0) {
-      console.log(`[KnowledgeGraph] Re-keyed ${rk.rekeyed} + merged ${rk.merged} person node(s) by contact id`)
-    }
-  } catch (e) {
-    console.warn('[KnowledgeGraph] Person re-key pass failed (non-fatal):', e)
-  }
+  // A directed ingest cannot change provenance outside its recording.
+  if (recordingId !== undefined) return result
 
-  // F18 (spec-004, Step 6.3): hygiene sweep for graph_edge_sources rows
-  // orphaned by a merge-collision repoint that had no keeper edge to
-  // transfer onto (a self-loop collapse — see mutations.ts::mergeNodes).
-  // Non-fatal; removeRecordingProvenance already tolerates orphaned rows via
-  // its own JOIN, so a failure here never affects correctness.
-  try {
-    pruneOrphanEdgeSources(store)
-  } catch (e) {
-    console.warn('[KnowledgeGraph] Orphan edge-source prune failed (non-fatal):', e)
+  // A failed or empty ingestion has no graph mutations to maintain. The manual
+  // re-key operation can still repair legacy nodes independently.
+  if (result.ingested > 0) {
+    // Bring any legacy name-keyed person nodes onto the contact-id identity.
+    try {
+      const rk = await rekeyExistingPersonNodesYielding()
+      if (rk.rekeyed + rk.merged > 0) {
+        console.log(`[KnowledgeGraph] Re-keyed ${rk.rekeyed} + merged ${rk.merged} person node(s) by contact id`)
+      }
+    } catch (e) {
+      console.warn('[KnowledgeGraph] Person re-key pass failed (non-fatal):', e)
+    }
+
+    // F18 (spec-004, Step 6.3): hygiene sweep for graph_edge_sources rows
+    // orphaned by a merge-collision repoint that had no keeper edge to
+    // transfer onto (a self-loop collapse — see mutations.ts::mergeNodes).
+    // Non-fatal; removeRecordingProvenance already tolerates orphaned rows via
+    // its own JOIN, so a failure here never affects correctness.
+    try {
+      pruneOrphanEdgeSources(store)
+    } catch (e) {
+      console.warn('[KnowledgeGraph] Orphan edge-source prune failed (non-fatal):', e)
+    }
   }
 
   return result
@@ -456,15 +883,14 @@ export async function ingestFromFolder(folderPath: string): Promise<IngestResult
     throw new Error(`Path is not a directory: ${resolved}`)
   }
 
-  const providerConfig = getGraphProviderConfig()
-  if (!providerConfig) {
-    throw new Error('No AI provider configured. Please set a provider API key in Settings.')
+  if (generationTaskIntent(getConfig(), 'graphExtract').kind !== 'inherit' ||
+      getConfig().brains?.taskRouting?.graphExtract === 'model-host-generate') {
+    throw new Error('Model Host graph extraction requires a recording ID.')
   }
+  const route = await graphExtractionRoute()
+  if (route.execution !== 'cloud') throw new Error('Model Host graph extraction requires a recording ID.')
 
   const store = getKnowledgeGraphStore()
-  // A folder ingest has no recording: its rows have none.
-  const llm = trackedExtractor(providerConfig, null)
-
   const files = readdirSync(resolved).filter((f) => {
     const ext = extname(f).toLowerCase()
     return ext === '.txt' || ext === '.md'
@@ -495,7 +921,9 @@ export async function ingestFromFolder(folderPath: string): Promise<IngestResult
         date: undefined,
       }
 
-      const extraction = await extractGraphFromTranscript(content, meta, llm)
+      // Folder ingestion has no recording or provider checkpoint.
+      const extraction = await prepareCloudGraphExtraction(route, null, content, meta).extract()
+      if (!route.isCurrent()) throw new Error('Graph extraction selection changed.')
       // Atomic + race-checked for the same reasons as ingestFromDbTranscripts
       // above: a mid-ingest failure must not half-commit nodes/edges without
       // the marker, and a concurrent ingest that committed during the await
@@ -508,10 +936,12 @@ export async function ingestFromFolder(folderPath: string): Promise<IngestResult
         )
         if (claimed) return false // lost the race — a concurrent ingest committed first
 
-        ingestExtraction(store, extraction, meta, {
-          now: new Date().toISOString(),
-          resolvePerson: makePersonResolver(),
-        })
+        if (!graphOutputRestricted(route.settings) || Object.values(extraction).some(items => items.length > 0)) {
+          ingestExtraction(store, extraction, meta, {
+            now: new Date().toISOString(),
+            resolvePerson: makePersonResolver(),
+          })
+        }
 
         run(
           'INSERT INTO graph_ingested_transcripts (transcript_id, ingested_at) VALUES (?, ?)',
@@ -1002,12 +1432,91 @@ interface PersonNodeRow {
  */
 export function rekeyExistingPersonNodes(): { rekeyed: number; merged: number; skipped: number } {
   const store = getKnowledgeGraphStore()
-  const db = store.db
-  const result = { rekeyed: 0, merged: 0, skipped: 0 }
-
-  const nameKeyed = db.queryAll<PersonNodeRow>(
+  const nameKeyed = store.db.queryAll<PersonNodeRow>(
     "SELECT id, label, norm_key, props FROM graph_nodes WHERE type = 'person' AND norm_key NOT LIKE 'contact:%'"
   )
+  return rekeyPersonNodeBatch(nameKeyed)
+}
+
+type PersonRekeyResult = { rekeyed: number; merged: number; skipped: number }
+let personRekeyMaintenance: Promise<PersonRekeyResult> | null = null
+let personRekeyRequested = 0
+
+/** Automatic maintenance must not monopolize the window's main-process thread. */
+export function rekeyExistingPersonNodesYielding(): Promise<PersonRekeyResult> {
+  personRekeyRequested++
+  // Debounced graph ingests can overlap while a provider request is pending.
+  // They share this maintenance pass rather than launching competing scans.
+  if (personRekeyMaintenance) return personRekeyMaintenance
+  personRekeyMaintenance = (async () => {
+    const result = { rekeyed: 0, merged: 0, skipped: 0 }
+    let generation: number
+    do {
+      generation = personRekeyRequested
+      const pass = await rekeyPersonNodesInPages()
+      result.rekeyed += pass.rekeyed
+      result.merged += pass.merged
+      // A coalesced request needs a fresh scan: an ingest may have inserted a
+      // person behind our cursor. Report remaining skips, not repeated visits.
+      result.skipped = pass.skipped
+    } while (generation !== personRekeyRequested)
+    return result
+  })().finally(() => { personRekeyMaintenance = null })
+  return personRekeyMaintenance
+}
+
+async function rekeyPersonNodesInPages(): Promise<PersonRekeyResult> {
+  const result = { rekeyed: 0, merged: 0, skipped: 0 }
+  const startedAt = performance.now()
+  let maxPageMs = 0
+  let pages = 0
+  const upperId = getKnowledgeGraphStore().db.queryOne<{ id: string }>(
+    "SELECT id FROM graph_nodes WHERE type = 'person' AND norm_key NOT LIKE 'contact:%' ORDER BY id DESC LIMIT 1"
+  )?.id
+  if (upperId === undefined) return result
+  let afterId: string | null = null
+  for (;;) {
+    await yieldToEventLoop()
+    // Page by immutable identity: rekeying changes norm_key and merging deletes
+    // rows, so OFFSET or a norm_key cursor could skip remaining people.
+    const rows = getKnowledgeGraphStore().db.queryAll<PersonNodeRow>(
+      `SELECT id, label, norm_key, props FROM graph_nodes
+       WHERE type = 'person' AND norm_key NOT LIKE 'contact:%'
+         AND id <= ?
+         ${afterId === null ? '' : 'AND id > ?'}
+       ORDER BY id LIMIT 4`,
+      afterId === null ? [upperId] : [upperId, afterId]
+    )
+    if (rows.length === 0) {
+      const elapsedMs = Math.round(performance.now() - startedAt)
+      if (elapsedMs > 5000 || maxPageMs > 250) {
+        console.warn('[KnowledgeGraph] Slow person maintenance', {
+          elapsedMs, maxPageMs: Math.round(maxPageMs), pages,
+          nodes: result.rekeyed + result.merged + result.skipped,
+        })
+      }
+      return result
+    }
+    const nextId = rows[rows.length - 1].id
+    if (afterId !== null && nextId <= afterId) throw new Error('Person rekey cursor did not advance')
+    // This synchronous batch builds NEW exclusion/visibility state after every
+    // yield. A deletion or rating change handled by the UI between pages must
+    // take effect before any further identity mutation.
+    const pageStartedAt = performance.now()
+    const page = rekeyPersonNodeBatch(rows)
+    maxPageMs = Math.max(maxPageMs, performance.now() - pageStartedAt)
+    pages++
+    result.rekeyed += page.rekeyed
+    result.merged += page.merged
+    result.skipped += page.skipped
+    afterId = nextId
+  }
+}
+
+function rekeyPersonNodeBatch(nameKeyed: PersonNodeRow[]): PersonRekeyResult {
+  const store = getKnowledgeGraphStore()
+  const db = store.db
+  const result = { rekeyed: 0, merged: 0, skipped: 0 }
 
   // ADV47-1 (round-49): this AUTOMATIC maintenance rekey/merge (runs after every
   // transcript ingestion) is a MUTATION — it repoints edges / deletes / rewrites

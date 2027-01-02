@@ -490,6 +490,38 @@ describe('useOperations', () => {
     })
   })
 
+  it('releases refused bulk requests while retaining the scope of queued downloads', async () => {
+    const { requestScopedDownloads, drainDownloadQueue, releaseDownloadBookkeeping } =
+      await import('@/hooks/useDownloadOrchestrator')
+    const { result } = renderHook(() => useOperations())
+    const filenames = ['ready.hda', 'waiting.hda', 'pending.hda']
+    mockQueueDownloads.mockResolvedValueOnce({
+      queued: ['ready.hda'],
+      skipped: [
+        { filename: 'waiting.hda', skip: 'awaiting-source', reason: 'The device reports zero bytes.' },
+        { filename: 'pending.hda', skip: 'already-queued', reason: 'Already in the download queue' }
+      ]
+    })
+
+    await act(async () => {
+      expect(await result.current.queueBulkDownloads(filenames.map(filename => ({
+        id: filename,
+        filename,
+        deviceFilename: filename,
+        location: 'device-only',
+        syncStatus: 'not-synced',
+        transcriptionStatus: 'none',
+        size: filename === 'waiting.hda' ? 0 : 4096,
+        duration: 0,
+        dateRecorded: new Date('2026-01-15')
+      })))).toBe(1)
+    })
+
+    expect(requestScopedDownloads).toHaveBeenCalledWith(filenames)
+    expect(releaseDownloadBookkeeping).toHaveBeenCalledExactlyOnceWith('waiting.hda')
+    expect(drainDownloadQueue).toHaveBeenCalled()
+  })
+
   describe('cancelAllTranscriptions', () => {
     it('calls IPC and retains stopped outcomes', async () => {
       const { result } = renderHook(() => useOperations())

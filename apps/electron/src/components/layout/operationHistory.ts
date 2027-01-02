@@ -73,20 +73,29 @@ export function splitBySession<T extends SessionTagged>(items: readonly T[]): { 
   return { current, earlier }
 }
 
-/** The Library source a download row refers to (device or local file name). */
-export function recordingForDownload(
-  recordings: readonly UnifiedRecording[],
-  filename: string
-): UnifiedRecording | undefined {
-  return recordings.find((r) => r.filename === filename || ('deviceFilename' in r && r.deviceFilename === filename))
+/** Resolve operation rows without rescanning the Library for each progress update. */
+export function indexOperationRecordings(recordings: readonly UnifiedRecording[]) {
+  const byId = new Map<string, UnifiedRecording>()
+  const byFilename = new Map<string, UnifiedRecording>()
+  for (const recording of recordings) {
+    if (!byId.has(recording.id)) byId.set(recording.id, recording)
+    if (!byFilename.has(recording.filename)) byFilename.set(recording.filename, recording)
+    const deviceFilename = 'deviceFilename' in recording ? recording.deviceFilename : undefined
+    if (deviceFilename && !byFilename.has(deviceFilename)) byFilename.set(deviceFilename, recording)
+  }
+  return { byId, byFilename }
 }
 
 /** How an operation row names its recording: the display title, never the file name. */
+const operationDateTime = new Intl.DateTimeFormat('en', {
+  month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit'
+})
+
 export function operationLabel(recording: UnifiedRecording | undefined): string {
   if (!recording) return 'Recording'
   const title = getDisplayTitle(recording)
   const date = recording.dateRecorded
   return title.source !== 'date' && date instanceof Date && !Number.isNaN(date.getTime())
-    ? `${title.primaryText} · ${date.toLocaleString('en', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })}`
+    ? `${title.primaryText} · ${operationDateTime.format(date)}`
     : title.primaryText
 }

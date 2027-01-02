@@ -85,6 +85,33 @@ describe('separate channel ASR', () => {
       channelRole: 'microphone', timestampSource: 'audio-window' })
     expect(merged.segments[1].channelRole).toBe('unknown')
   })
+  it('finishes both transcripts before launching the acoustic workers on the same track files', async () => {
+    const calls = []
+    let tracks
+    const mono = async path => {
+      calls.push(`asr:${tracks.indexOf(path)}`)
+      return result
+    }
+    const split = async (_audio, options) => {
+      const args = options.workerArgs('input')
+      const directory = args[args.indexOf('--output-dir') + 1]
+      tracks = [join(directory, 'channel-0.wav'), join(directory, 'channel-1.wav')]
+      await Promise.all(tracks.map(path => writeFile(path, 'fixture')))
+      return { channels: 2, durationSeconds: 2, sourceSha256: 'a'.repeat(64), tracks }
+    }
+    const enrich = async (path, transcript, options) => {
+      await access(path)
+      calls.push(`diarization:${tracks.indexOf(path)}`)
+      expect(options.timeoutMs).toBeGreaterThan(0)
+      expect(options.extension).toBe('.wav')
+      return transcript
+    }
+    const merged = await runSeparateChannels('input', { channelMode: 'separate',
+      workerPath: '/trusted/worker.py', timeoutMs: 1000 }, mono, split, enrich)
+    expect(calls).toEqual(['asr:0', 'asr:1', 'diarization:0', 'diarization:1'])
+    expect(merged.segments).toHaveLength(2)
+    await expect(access(tracks[0])).rejects.toThrow()
+  })
   it.each(['success', 'cancel', 'second-failure'])('serializes tracks and cleans owned files: %s', async mode => {
     let directory, calls = 0, running = 0
     const controller = new AbortController()

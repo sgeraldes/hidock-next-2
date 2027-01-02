@@ -61,7 +61,7 @@ this host and its runtime fingerprint still matches. A paired client can request
 `POST /runtime/prepare-asr` over HTTPS and an allowlisted model. The idle host exits through its tray, prepares
 the private runtime, records `logs/prepare-asr.log`, and restarts. Active work rejects preparation with HTTP 409.
 
-## Install it on the GPU machine
+## Install Model Host
 
 Build the installer on a machine that has zig on PATH (or `ZIG_PATH`) and has
 built the client once, because that is what puts NSIS in electron-builder's
@@ -79,13 +79,12 @@ ffmpeg, WAV included, and a GPU machine bought for games has none on PATH. In a
 git worktree without its own `node_modules`, point the build at one with
 `FFMPEG_PATH`. It is **not code-signed**, so SmartScreen warns on first run.
 
-On the GPU machine: double-click it. Nothing else. Per-user, no administrator, no
-Windows service, no system Python, PATH, CUDA toolkit or Ollama touched. It:
+Run the per-user installer on the computer providing processing. It sets up a tray app and a private model runtime.
 
 1. copies the program to `%LOCALAPPDATA%\Programs\HiDock Model Host`;
 2. runs `setup.ps1` with no questions, in a console that shows progress and
-   closes by itself: the GPU and driver it found, a private Python 3.11, the CUDA
-   12.6 build of torch (about 2.5 GB) and pyannote at the versions in
+   closes by itself: the GPU and driver it found, a private Python 3.11, the
+   torch build for the detected backend and pyannote at the versions in
    `installer/constraints.txt` (a freeze of the client's working venv; without
    the pins pip swaps in PyPI's CPU torch; regenerate with
    `uv pip freeze --python <venv python>`, minus the `+cuNNN` tags). With a GPU it
@@ -143,17 +142,28 @@ while stepping aside, grey when paused by hand.
 ## Pairing
 
 For five minutes after the service first starts with nobody paired, it accepts
-the first HiDock with no code: in HiDock, Settings → Transcription → Model host,
+the first Next client without a code. In Next, open Settings → Processing → Computers,
 type `gamestation:8765`, leave the code empty and press **Pair**. The tray can
 cancel that window, resume it while nobody has connected, or disconnect every
-HiDock and open it again. The 8-digit code from Pairing ▸ Show a pairing code
+Next client and open it again. The 8-digit code from Pairing ▸ Show a pairing code
 still works, five minutes, five wrong guesses.
 
-Pairing also provisions the host: HiDock sends its Hugging Face token
-(`PUT /secrets/hf-token`) and when to step aside. The host keeps the token in
-`secrets.json`, runs the voice model once on a synthetic clip, and offers
-`diarize` only after that. **Check** in HiDock sends the token again to a host
-still waiting for it. The person never types a token on the gamestation.
+Pairing creates the connection and sends the saved step-aside preference. Use
+**Send Hugging Face token** in **Processing → Computers** to grant access for
+gated models. The host stores this credential in `secrets.json` and validates
+the voice model on a synthetic clip before offering diarization.
+
+Computers shows the host's validated engines and its model volume. Choose an
+execution backend and worker thread budget while the host is idle. A CUDA
+memory threshold checks fresh telemetry before admission. It does not allocate
+memory or limit another application. Pausing admission lets running jobs finish
+while the host stays available for status checks. The tray controls whether the
+service runs. Model preparation uses the installed tray's bundled actions.
+
+Disconnect this host revokes only this client's authorization and clears its saved
+connection and certificate. Removing the last client keeps automatic pairing closed.
+If the host is offline or too old to confirm revocation, Next warns that access
+may remain on the host. Use its tray to manage the remaining clients.
 
 ## The wire
 
@@ -161,10 +171,16 @@ still waiting for it. The person never types a token on the gamestation.
 |---|---|---|
 | `GET /health` | anyone; detail to a paired client | version and state; to a paired client also GPU, driver, paired count, `setup`, `stepAside`, `pairing` |
 | `POST /pair` | anyone | trades a code, or nothing during the automatic window, for a token |
+| `DELETE /v1/pairing/self` | paired | revoke only the calling client |
+| `POST /v1/embeddings` | paired | embed text in the verified model space |
 | `POST /jobs/diarize` | paired | audio in the body, the worker's result back; 503 until the model has run once |
 | `POST /v1/systemone` | paired | Jev's body (`state`, `questions`) with `model` `clef` or `clef-flash`, up to 1 MB, text and JSON state only; Jev's answer back. 503 with each model's state while it downloads; 404 where setup did not install the decision runtime |
 | `PUT /secrets/hf-token` | paired | HiDock's Hugging Face token; answers 202 and validates in the background |
 | `PUT /settings/step-aside` | paired | `any-use`, `games` or `never`, written to `config.json` for the tray icon |
+| `GET /v1/host-settings` | paired over TLS or loopback | host policy, validated backend offers and model volume capacity |
+| `PUT /v1/host-settings` | paired over TLS or loopback | update the backend, worker thread budget, CUDA admission threshold or temporary audio policy while idle |
+| `POST /v1/host-control` | paired over TLS or loopback | persist `pause-admission` or `resume-admission` |
+| `POST /v1/jobs/{id}/recover` | original paired owner over TLS or loopback | recover eligible interrupted input using the job revision from its latest status response |
 | `GET /diagnostics` | paired | the end of `setup.log`, `service.log` and `repair.log`, and what torch says about CUDA |
 | `POST /runtime/repair` | paired | reinstalls the pinned torch and torchaudio from the CUDA index (`--force-reinstall --no-deps`), then tests the model again; answers 202, `/health` shows `repairing` |
 | `PUT /update` | paired | a Model Host installer; the service keeps it and exits with code 75, and the tray icon runs it with `/S` outside its job and quits; the installer starts the icon again |
@@ -210,6 +226,19 @@ something it cannot see. Audio is written to a temp file and deleted when the
 job ends, including when it fails, times out or is cancelled. A client that
 hangs up aborts the job instead of holding the lane for an hour.
 
+## Temporary audio
+
+Successful, failed or cancelled jobs erase their input. The default also erases
+partial and interrupted inputs at service startup. With interrupted recovery
+enabled, the service may retain a complete, verified upload for a 15-minute
+window measured from upload. It removes expired input while running.
+
+A status response with `status: "interrupted"` and an unexpired
+`recoveryExpiresAt` identifies a recoverable job. The original paired client
+can request recovery with `{ "expectedRevision": 12 }`.
+The service rechecks the runtime identity and input hash before taking the job
+back to `running`. Check the same job's status if the response is lost.
+
 ## Where things live
 
 | Path | What |
@@ -235,9 +264,8 @@ leaves that directory in place and says so.
 The full design is `docs/performance/native-windows-model-host-spec.md`. Not in
 this build:
 
-- Embeddings over the worker protocol (Ollama remains a separate service).
-- Real GAMESTATION acceptance of the new ASR engines; they are not advertised until their preparation test succeeds.
-- A resource governor that admits jobs by free VRAM.
+- Automatic migration across incompatible embedding spaces.
+- Admission based on guaranteed GPU reservations. The current threshold checks free memory at admission.
 - Signed pack manifests, resumable model downloads, atomic activation.
 - More than one concurrently admitted heavy job (durable single-job admission is implemented).
 - Code signing.
@@ -287,8 +315,58 @@ so an installer built from a checkout with `core.autocrlf=true` keeps the models
 ASR, semantic, native-diarization and realtime proofs written before this, with the raw bytes of
 an LF or a CRLF install, are still accepted. The text-generation proof now hashes those scripts by
 content, not by file time; one made before this change does not match and is prepared once more.
+
+The generation failure response can include an allowlisted phase and code. Updating
+`src/generation.mjs` invalidates its existing readiness proof. After current jobs finish,
+deploy the host update and run the installed generation preparation before resuming generation.
+For a host using legacy Qwen3, paired `GET /health` reports `textGeneration.ready` and its `modelVersion`.
+For Speed and Precision, verify both entries in `generationProfiles` on paired `GET /v1/capabilities`.
+The paired desktop binding and summary checkpoints can be reused when the model version and pairing stay the same.
+Two benchmark generation profiles can be qualified from weights already on the host.
+`speed` uses Qwen4-35B-A3B UD-IQ2_XS and `precision` uses Muse Glimmer 1.5 30B INT4-Q4_K.
+When the host already has a registered local model root, use **Computers → Prepare text generation** in
+Next or the same preparation action in the Model Host tray. The installed script requalifies Speed and
+Precision in place, without downloading or changing the root. If either check fails, it keeps both previous
+proofs and records the cause in the host's preparation logs. Without a registered root this action prepares
+the legacy Qwen3 model. Use the local command below once to register a new model root or move the weights.
+
+Quit the Model Host tray and wait for its service to stop. Run the following
+command locally with the installed host's Node. Supply the existing host root
+and the local model directory containing the pinned `runtime` and `overnight` trees.
+
+```powershell
+& "C:\path\to\HiDock Model Host\node.exe" "C:\path\to\HiDock Model Host\src\qualify-generation-profiles.mjs" --root "C:\path\to\host-data" --models "D:\path\to\prepared-models"
+```
+
+The command locks the selected host root and holds its configured ports so the
+service cannot run during qualification. The existing validator checks the runtime
+revision, verifies each GGUF part's size and SHA-256, tests Spanish JSON with
+CUDA offload, and verifies clean teardown. Both profiles must pass before the
+command updates the host configuration and publishes their proofs. A validation
+failure keeps the previous root and proofs. Use existing local paths without
+junctions or symlinks. Restart the host from its tray when the command succeeds.
+
+If the command is forcibly interrupted, keep the tray closed and retain its
+preparation locks and `.generation-qualification-*` directory until recovery
+has been checked. That directory contains any staged proofs and available
+backups of the previous profiles. A publish failure that cannot be rolled
+back reports the recovery directory and keeps the startup locks in place.
+
+An existing legacy installation can rebuild its
+readiness proof by running the same validator with only `"<HostRoot>"` as its argument.
+
+Paired `GET /v1/capabilities` reports readiness and bounds under `generationProfiles`. To
+bind a benchmark profile, send `profile` and the exact advertised `expectedModelVersion`
+to `POST /v1/generate`. The response identifies the profile, model and revision used.
+Requests without `profile` use the legacy model contract.
+
 Cohere requires an explicit language (for example `es`); VibeVoice permits automatic language.
 These steps have not yet been exercised on GAMESTATION with this release.
+
+QVAC TranscribePsy2 0.6B and 250M EU-sub use the offline CPU Parakeet CLI and detect the language from audio.
+On first preparation, install CMake on the host's PATH and the Visual Studio C++ build tools with a Windows SDK.
+Preparation builds the pinned Windows x64 AVX2 CLI and verifies the official Q8_0 checkpoint (750 MB or 305 MB).
+Transcription reports audio-window bounds. Word alignment and speaker identity are supplied by other stages.
 
 If the preparation process was forcibly terminated, its `asr-preparing.lock` may remain in the host
 root. Confirm preparation and its worker have exited before removing that specific lock. Ordinary

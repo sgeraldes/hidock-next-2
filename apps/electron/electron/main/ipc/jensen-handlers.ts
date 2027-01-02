@@ -283,6 +283,7 @@ const liveDiagnostics = new DeviceAudioDiagnostics()
 const liveSenders = new Map<number, Parameters<typeof liveTranscription.start>[0]>()
 const destructionObservers = new WeakSet<object>()
 let lastCaptureSessionId: string | null = null
+let savedLiveCaptureId: string | null = null
 let liveRead: ReturnType<ReturnType<typeof getJensenDevice>['getRealtimeData']> | null = null
 let lastDiagnosticsAt = 0
 const audioSession = new DeviceAudioSession({
@@ -292,12 +293,13 @@ const audioSession = new DeviceAudioSession({
   startTranscription: owner => {
     const sender = liveSenders.get(owner)
     if (!sender) return Promise.reject(new Error('Live window unavailable'))
-    return liveTranscription.start(sender)
+    return liveTranscription.start(sender, audioSession.snapshot().sessionId ?? undefined)
   },
   pauseTranscription: () => liveTranscription.pause(),
   stopTranscription: () => liveTranscription.stop(),
   startRecording: (options, sessionId) => {
     lastCaptureSessionId = sessionId
+    savedLiveCaptureId = null
     return startLiveRecording(options, sessionId)
   },
   finishRecording: () => finishLiveRecordingFile(),
@@ -341,6 +343,7 @@ function finishLiveRecordingFile(): void {
   } finally {
     setLiveRecording(false)
   }
+  if (result?.status === 'saved') savedLiveCaptureId = lastCaptureSessionId
   if (result && result.status !== 'empty') tellWindows(result)
 }
 
@@ -1175,6 +1178,12 @@ export function registerJensenHandlers(): void {
     if (!event.sender.isDestroyed()) event.sender.send('jensen:audio-diagnostics', audioDiagnosticsFor(event.sender.id ?? 0))
   }
   ipcMain.handle('jensen:getAudioDiagnostics', event => audioDiagnosticsFor(event.sender.id ?? 0))
+  ipcMain.handle('jensen:getLiveAudioStatus', () => {
+    const session = audioSession.snapshot()
+    const captureId = session.sessionId ?? lastCaptureSessionId
+    return { session, lastCaptureId: lastCaptureSessionId, captureFrames: liveDiagnostics.snapshot().frames,
+      recordingSaved: captureId !== null && savedLiveCaptureId === captureId, monitor: liveTranscription.monitor(captureId) }
+  })
   ipcMain.handle('jensen:startRealtime', async (event, args) => {
     try {
       const realtimeDevice = getJensenDevice()

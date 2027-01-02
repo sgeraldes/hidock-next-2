@@ -4,16 +4,15 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync, existsSy
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { execFileSync } from 'child_process'
+import { createHash } from 'crypto'
 import ffmpegPath from 'ffmpeg-static'
 import { prepareStoredAudioChannels, inspectStoredAudio } from '../stored-audio-channels'
 let folder: string
-function wav(channels: number): Buffer {
-  const frames = 16000,
-    data = Buffer.alloc(frames * channels * 2),
-    head = Buffer.alloc(44)
+function wav(channels: number, frames = 16000,
+  sample = (frame: number, channel: number) => Math.round(Math.sin(frame * (channel + 1) * 0.13) * 4000)): Buffer {
+  const data = Buffer.alloc(frames * channels * 2), head = Buffer.alloc(44)
   for (let i = 0; i < frames; i++)
-    for (let c = 0; c < channels; c++)
-      data.writeInt16LE(Math.round(Math.sin(i * (c + 1) * 0.13) * 4000), 2 * (i * channels + c))
+    for (let c = 0; c < channels; c++) data.writeInt16LE(sample(i, c), 2 * (i * channels + c))
   head.write('RIFF')
   head.writeUInt32LE(data.length + 36, 4)
   head.write('WAVEfmt ', 8)
@@ -42,6 +41,95 @@ beforeAll(() => {
   folder = mkdtempSync(join(tmpdir(), 'stored-audio-fixtures-'))
 })
 afterAll(() => rmSync(folder, { recursive: true, force: true }))
+it('only reports silence after decoding every channel and verifying original bytes', async () => {
+  const file = join(folder, 'gate.wav')
+  const bytes = wav(2)
+  bytes.fill(0, 44)
+  writeFileSync(file, bytes)
+  const reports: unknown[] = []
+  const checkNullAudio = { contradicted: false, report: (result: unknown) => reports.push(result) }
+  const layout = await inspectStoredAudio(file, { checkNullAudio })
+  expect(layout.originalSha256).toBe(createHash('sha256').update(bytes).digest('hex'))
+  expect(reports).toEqual([expect.objectContaining({ category: 'silent', duration: 1 })])
+  for (let i = 0; i < 16000; i++) bytes.writeInt16LE(Math.round(40 * Math.sin(i * 0.1)), 46 + i * 4)
+  writeFileSync(file, bytes)
+  await inspectStoredAudio(file, { checkNullAudio })
+  await expect(inspectStoredAudio(file, { checkNullAudio, signal: AbortSignal.abort() })).rejects.toThrow()
+  writeFileSync(file, bytes.subarray(0, 17))
+  await expect(inspectStoredAudio(file, { checkNullAudio })).rejects.toThrow()
+  expect(reports).toHaveLength(1)
+})
+
+it('preserves a native signal below PCM16 quantization', async () => {
+  const path = join(folder, 'sub-pcm16.wav')
+  const head = wav(2).subarray(0, 44)
+  const samples = Buffer.alloc(16000 * 8)
+  head.writeUInt32LE(samples.length + 36, 4)
+  head.writeUInt16LE(3, 20) // IEEE float
+  head.writeUInt32LE(16000 * 8, 28)
+  head.writeUInt16LE(8, 32)
+  head.writeUInt16LE(32, 34)
+  head.writeUInt32LE(samples.length, 40)
+  for (let i = 0; i < 16000; i++) samples.writeFloatLE(1e-7 * Math.sin(i * 0.1), i * 8 + 4)
+  writeFileSync(path, Buffer.concat([head, samples]))
+  const reports: unknown[] = []
+  await inspectStoredAudio(path, { checkNullAudio: { contradicted: false, report: signal => reports.push(signal) } })
+  expect(reports).toHaveLength(0)
+})
+
+it('holds a steady stereo floor as inconclusive and preserves weak activity in either channel', async () => {
+  const file = join(folder, 'floor.wav')
+  let random = 24
+  const source = wav(2, 393408, (frame, channel) => {
+    if (channel === 0) return 0
+    random = (Math.imul(random, 1664525) + 1013904223) >>> 0
+    return Math.round((random / 2 ** 31 - 1) * (25 + 3 * Math.sin(Math.floor(frame / 1600))))
+  })
+  writeFileSync(file, source)
+  const reports: unknown[] = []
+  const checkNullAudio = { contradicted: false, report: (result: unknown) => reports.push(result) }
+  await inspectStoredAudio(file, { checkNullAudio })
+  expect(reports).toEqual([expect.objectContaining({ category: 'quiet-floor' })])
+
+  for (const channel of [0, 1]) {
+    const speechCandidate = Buffer.from(source)
+    for (let i = 0; i < 32000; i++) {
+      const offset = 44 + (64000 + i) * 4 + channel * 2
+      const amplitude = (1 + Math.sin(i * 0.0006)) * 40
+      speechCandidate.writeInt16LE(speechCandidate.readInt16LE(offset) + Math.round(amplitude * Math.sin(i * 0.1)),
+        offset)
+    }
+    writeFileSync(file, speechCandidate)
+    await inspectStoredAudio(file, { checkNullAudio })
+  }
+  expect(reports).toHaveLength(1)
+}, 20000)
+
+it('preserves both PCM tracks and original native markers when decoding a marked WAV', async () => {
+  const source = join(folder, 'native-marked.hda')
+  const original = wav(2)
+  const trailer = Buffer.alloc(20)
+  trailer.write('HiDockVM')
+  trailer.writeUInt32LE(2, 8)
+  trailer.writeUInt32LE(200, 12)
+  trailer.writeUInt32LE(800, 16)
+  const marked = Buffer.concat([original, trailer])
+  writeFileSync(source, marked)
+  const prepared = await prepareStoredAudioChannels(source, folder)
+  try {
+    expect(prepared.tracks).toHaveLength(2)
+    expect(prepared.layout.durationSeconds).toBe(1)
+    expect(prepared.layout.originalSha256).toBe(createHash('sha256').update(marked).digest('hex'))
+    for (const track of prepared.tracks) {
+      const expected = Buffer.alloc(16000 * 2)
+      for (let i = 0; i < 16000; i++) {
+        expected.writeInt16LE(original.readInt16LE(44 + (i * 2 + track.channelIndex) * 2), i * 2)
+      }
+      expect(pcm(track.path)).toEqual(expected)
+    }
+    expect(readFileSync(source)).toEqual(marked)
+  } finally { await prepared.cleanup() }
+}, 60000)
 it.each([
   ['ogg', 'libopus', 'ogg'], ['flac', 'flac', 'flac'],
   ['m4a', 'aac', 'mp4'], ['webm', 'libopus', 'webm']
@@ -160,6 +248,33 @@ it('refuses multichannel without downmix, invalid mapping, cancellation and clea
   expect(result.tracks[0].sourceRole).toBe('microphone')
   await result.cleanup()
 }, 60000)
+
+it('bounds legacy device MP3 with a counted empty marker table and rejects broken middle frames', async () => {
+  const path = join(folder, 'legacy-counted.wav')
+  const header = wav(1).subarray(0, 44)
+  const data = Buffer.alloc(288 * 100 + 12)
+  for (let i = 0; i < 100; i++) data.writeUInt32BE(0xfff388c4, i * 288)
+  data.write('HiDockVM', data.length - 12)
+  header.writeUInt32LE(36 + data.length, 4)
+  header.writeUInt32LE(data.length, 40)
+  const bytes = Buffer.concat([header, data])
+  writeFileSync(path, bytes)
+  const reports: unknown[] = []
+  const checkNullAudio = { contradicted: false, report: (result: unknown) => reports.push(result) }
+  const layout = await inspectStoredAudio(path, { checkNullAudio })
+  expect(layout.container).toBe('riff-mpeg')
+  expect(layout.durationSeconds).toBeCloseTo(3.6)
+  expect(reports).toEqual([expect.objectContaining({ category: 'silent', duration: 3.6 })])
+  expect(readFileSync(path)).toEqual(bytes)
+  bytes[44 + 288 * 72] = 0
+  writeFileSync(path, bytes)
+  await expect(inspectStoredAudio(path, { checkNullAudio })).rejects.toThrow('Invalid legacy device MPEG frame')
+  bytes[44 + 288 * 72] = 255
+  bytes.writeUInt32LE(1, bytes.length - 4)
+  writeFileSync(path, bytes)
+  await expect(inspectStoredAudio(path, { checkNullAudio })).rejects.toThrow(/trailer/i)
+  expect(reports).toHaveLength(1)
+})
 
 it('detects headerless wrapped MPEG but never mistakes one PCM sync-looking sample for MPEG', async () => {
   const source = join(folder, 'raw-source.wav')

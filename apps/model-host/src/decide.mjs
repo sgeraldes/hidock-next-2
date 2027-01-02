@@ -240,7 +240,7 @@ export class DecideModels {
     const child = this.spawnFn(this.options.pythonPath, [this.options.workerPath], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(this.options.env || {}) },
+      env: { ...process.env, ...(typeof this.options.env === 'function' ? this.options.env() : this.options.env) },
     })
     const worker = { child, pending: new Map(), nextId: 1, stderr: '' }
     this.worker = worker
@@ -329,7 +329,7 @@ export class DecideModels {
     const child = this.spawnFn(
       this.options.pythonPath,
       [this.options.workerPath, '--download', repo, '--revision', revision, '--dir', dir],
-      { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, ...(this.options.env || {}) } }
+      { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, ...(typeof this.options.env === 'function' ? this.options.env() : this.options.env) } }
     )
     const download = { name, child }
     this.download = download

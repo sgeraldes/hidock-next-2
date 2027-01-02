@@ -7,6 +7,7 @@ const deps = vi.hoisted(() => ({
   feature: true,
   eligible: true,
   recover: false,
+  execution: undefined as 'local' | undefined,
   space: 'space-a',
   release: null as null | (() => void),
   generate: vi.fn(),
@@ -37,6 +38,7 @@ vi.mock('../database', () => ({
 }))
 vi.mock('../config', () => ({
   getConfig: () => ({
+    processingTasks: { search: { execution: deps.execution } },
     brains: {
       taskRouting: { embed: 'model-host-embed' },
       enabled: { 'model-host-embed': true },
@@ -60,7 +62,7 @@ vi.mock('../vector-store', () => ({
         options.expectedProviderId
       ])
       if (!options.shouldGenerate()) return 0
-      await deps.generate()
+      await deps.generate(options.signal)
       if (!options.shouldPersist()) return 0
       deps.db.run('INSERT INTO vector_embeddings VALUES (?,?)', [options.recordingId, options.expectedProviderId])
       options.onBatchCommitted(4)
@@ -78,6 +80,7 @@ beforeEach(async () => {
   deps.feature = true
   deps.eligible = true
   deps.recover = false
+  deps.execution = undefined
   deps.space = 'space-a'
   deps.release = null
   deps.profile.mockReset().mockResolvedValue({ spaceId: 'space-a' })
@@ -132,6 +135,32 @@ it('cancel holds ownership until the in-flight call settles and refuses its late
     otherPartitionRows: 1
   })
 })
+it('keeps its cursor on a changed transcript and resumes using the new revision', async () => {
+  deps.generate.mockImplementationOnce(() => {
+    deps.db.run("UPDATE transcripts SET full_text='replacement' WHERE recording_id='a'")
+  })
+  const run = service.start({ maxBatches: 1 })
+  await service.waitForIdle()
+  expect(service.status()).toMatchObject({ state: 'failed', batches: 0, activePartitionRows: 0 })
+  expect(service.status().error).toMatch(/Transcript changed during indexing/)
+  service.control('resume', run.runId!)
+  await service.waitForIdle()
+  expect(service.status()).toMatchObject({ state: 'paused', batches: 1, activePartitionRows: 1 })
+})
+it('aborts the provider call when the owner cancels indexing', async () => {
+  const entered = new Promise<void>(resolve => {
+    deps.generate.mockImplementationOnce((signal: AbortSignal) => new Promise((_done, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      resolve()
+    }))
+  })
+  const run = service.start({ maxBatches: 1 })
+  await entered
+  expect(service.control('cancel', run.runId!).state).toBe('cancelling')
+  await service.waitForIdle()
+  expect(service.status()).toMatchObject({ state: 'cancelled', batches: 0, activePartitionRows: 0 })
+})
+
 it('pause finishes only the current batch; explicit resume refuses a changed binding', async () => {
   deps.generate.mockImplementation(
     () =>
@@ -188,4 +217,11 @@ it('rejects initiation with assistant disabled but permits cancelling persisted 
   expect(() => service.control('resume', run.runId!)).toThrow('Assistant feature is disabled')
   expect(service.control('cancel', run.runId!).state).toBe('cancelled')
   expect(() => service.start()).toThrow('Assistant feature is disabled')
+})
+
+it('refuses a remote maintenance run under local-only Search execution before contacting the host', () => {
+  deps.execution = 'local'
+  expect(() => service.start()).toThrow('This computer only')
+  expect(deps.profile).not.toHaveBeenCalled()
+  expect(deps.generate).not.toHaveBeenCalled()
 })

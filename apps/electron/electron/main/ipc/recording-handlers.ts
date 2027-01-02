@@ -40,7 +40,7 @@ import { filterEligibleRecordingIds } from '../services/recording-eligibility'
 import { applyDurationValueGate, recomputeAudioWarnings } from '../services/value-classification'
 import { syncTrustVerdicts } from '../services/transcript-trust'
 import { backfillTranscriptValidity } from '../services/transcript-validity-store'
-import { copyFileSync, existsSync, statSync } from 'fs'
+import { constants, copyFileSync, existsSync, statSync } from 'fs'
 import { basename, join, extname } from 'path'
 import { randomUUID } from 'crypto'
 import {
@@ -72,6 +72,7 @@ import {
   updateQueueItem,
   backfillTranscriptIntegrity,
 } from '../services/database'
+import { explicitFileProviderError, readProcessingTaskSettings } from '../../../src/shared/processing-task-settings'
 import { getConfig } from '../services/config'
 import { clearProviderCheckpoints } from '../services/provider-checkpoints'
 import { requestRemoteJobRestart } from '../services/remote-job-checkpoints'
@@ -522,17 +523,15 @@ export function registerRecordingHandlers(): void {
 
       // Generate a unique filename for the recordings folder
       const recordingsPath = getRecordingsPath()
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-').split('T')
-      const newFilename = `external-${timestamp[0]}-${timestamp[1].substring(0, 8)}${fileExtension}`
+      const recordingId = randomUUID()
+      const newFilename = `external-${recordingId}${fileExtension}`
       const destinationPath = join(recordingsPath, newFilename)
 
       // Copy the file to the recordings folder
-      copyFileSync(sourcePath, destinationPath)
+      copyFileSync(sourcePath, destinationPath, constants.COPYFILE_EXCL)
 
       // Create database entry. A HiDock-named file's date is authoritative over
       // the source file's mtime (a copy stamps the arrival time).
-      const recordingId = randomUUID()
-
       const recording: Omit<Recording, 'created_at'> = {
         id: recordingId,
         filename: newFilename,
@@ -645,11 +644,20 @@ export function registerRecordingHandlers(): void {
           return { success: false, error: 'recordingId is required' }
         }
         if (provider !== 'gemini' && provider !== 'local-asr' && provider !== 'vibevoice'
+          && provider !== 'remote-worker'
           && provider !== 'muse-voice' && provider !== 'mai-transcribe-2') {
           return { success: false, error: `Unsupported provider: ${provider}` }
         }
 
         const config = getConfig()
+        const destination = readProcessingTaskSettings(config.processingTasks, 'fileTranscription').execution ??
+          config.transcription.processingDestination
+        const conflict = explicitFileProviderError(provider, destination)
+        if (conflict) return { success: false, error: conflict }
+        if (provider === 'remote-worker' &&
+            (!config.transcription.modelHostUrl?.trim() || !config.transcription.modelHostToken?.trim())) {
+          return { success: false, error: 'Pair a remote worker before using remote transcription.' }
+        }
         if ((provider === 'muse-voice' && !config.transcription.museVoiceApiKey)
           || (provider === 'mai-transcribe-2' && (!config.transcription.maiTranscribeApiKey
             || !config.transcription.maiTranscribeEndpoint))) {
@@ -661,7 +669,9 @@ export function registerRecordingHandlers(): void {
             error: 'Gemini API key not configured. Please add your API key in Settings.'
           }
         }
-        if (provider === 'local-asr' || provider === 'vibevoice') {
+        const execution = config.transcription.transcriptionExecution ?? 'local'
+        const needsLocalRunner = destination === 'local' || execution === 'local'
+        if ((provider === 'local-asr' || provider === 'vibevoice') && needsLocalRunner) {
           const runnerPath = join(config.transcription.localAsrPath || '', 'mcp_runner.py')
           if (!config.transcription.localAsrPath || !existsSync(runnerPath)) {
             return {

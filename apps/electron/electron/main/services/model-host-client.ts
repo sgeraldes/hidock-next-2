@@ -43,7 +43,7 @@ type CachedHealth = {
 }
 
 let cachedHealth: CachedHealth | null = null
-let pendingHealth: { key: string; result: Promise<ModelHostHealth | null> } | null = null
+let pendingHealth: { key: string; result: Promise<ModelHostCheckResult> } | null = null
 
 /** Clear the process-wide health answer after a host job proves it is stale. */
 function invalidateModelHostHealthCache(): void {
@@ -70,6 +70,82 @@ export interface ModelHostSettings {
  */
 export type ModelHostHealth = ModelHostHealthReport
 
+export type ModelHostCheckFailureKind =
+  | 'timeout'
+  | 'dns'
+  | 'connection'
+  | 'tls'
+  | 'http-auth'
+  | 'http-server'
+  | 'http'
+  | 'invalid-json'
+  | 'invalid-response'
+  | 'invalid-url'
+  | 'network'
+
+export interface ModelHostCheckFailure {
+  kind: ModelHostCheckFailureKind
+  message: string
+  /** An allowlisted transport code or HTTP status, never raw error text. */
+  code?: string
+  status?: number
+}
+
+export interface ModelHostCheckResult {
+  health: ModelHostHealth | null
+  failure: ModelHostCheckFailure | null
+}
+
+const HEALTH_STATES = ['stopped', 'ready', 'paused', 'busy'] as const
+const SAFE_TRANSPORT_CODES = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED',
+  'ECONN_TIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'UND_ERR_CONNECT', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET', 'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+])
+
+/** Convert fetch/undici failures to a safe, stable reason without exposing URLs or credentials. */
+export function modelHostCheckFailureFromError(error: unknown): ModelHostCheckFailure {
+  const codes: string[] = []
+  const names: string[] = []
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+    const item = current as { code?: unknown; name?: unknown; cause?: unknown }
+    if (typeof item.code === 'string' && (SAFE_TRANSPORT_CODES.has(item.code) ||
+        /^(ERR_TLS_|ERR_SSL_|ERR_OSSL_)[A-Z0-9_]+$/.test(item.code))) codes.push(item.code)
+    if (typeof item.name === 'string') names.push(item.name)
+    current = item.cause
+  }
+  const code = codes[0]
+  if (names.some((name) => name === 'TimeoutError' || name === 'AbortError') ||
+      ['ETIMEDOUT', 'ECONNABORTED', 'ECONN_TIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'ERR_TLS_HANDSHAKE_TIMEOUT'].includes(code ?? '')) {
+    return { kind: 'timeout', code, message: `The Model Host health check timed out after ${HEALTH_TIMEOUT_MS} ms.` }
+  }
+  if (['ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL'].includes(code ?? '')) {
+    return { kind: 'dns', code, message: `The Model Host name could not be resolved (${code}).` }
+  }
+  if (code?.startsWith('CERT_') || code?.startsWith('ERR_TLS_') || code?.startsWith('ERR_SSL_') || code?.startsWith('ERR_OSSL_') ||
+      ['DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN'].includes(code ?? '')) {
+    return { kind: 'tls', code, message: `The Model Host TLS certificate or secure connection could not be verified (${code}).` }
+  }
+  if (['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'UND_ERR_CONNECT', 'UND_ERR_SOCKET'].includes(code ?? '')) {
+    return { kind: 'connection', code, message: `The Model Host connection failed (${code}).` }
+  }
+  return { kind: 'network', ...(code ? { code } : {}), message: 'The Model Host health check failed because of a network error.' }
+}
+
+function parseHealth(value: unknown): ModelHostHealth | null {
+  if (!value || typeof value !== 'object') return null
+  const candidate = value as Partial<ModelHostHealth>
+  if (typeof candidate.version !== 'string' ||
+      !HEALTH_STATES.includes(candidate.state as typeof HEALTH_STATES[number]) ||
+      !Array.isArray(candidate.capabilities) || !candidate.capabilities.every((item) => typeof item === 'string')) {
+    return null
+  }
+  return candidate as ModelHostHealth
+}
+
 /** Why the recording is not going to the host. Always a sentence for a person. */
 export class ModelHostUnavailableError extends Error {
   constructor(message: string) {
@@ -90,30 +166,42 @@ function normalizeBase(url: string): string {
   return parsed.href.replace(/\/+$/, '')
 }
 
-/**
- * Is the host there and willing?
- *
- * Returns null rather than throwing, because "no host" is the ordinary case on
- * a machine that never had one and must not read as an error.
- */
-export async function checkModelHost(
+export async function revokeOwnPairing(settings: ModelHostSettings): Promise<boolean> {
+  try {
+    const base = normalizeBase(settings.url)
+    const response = await modelHostFetch(base + '/v1/pairing/self', {
+      method: 'DELETE', headers: { authorization: 'Bearer ' + settings.token }, signal: AbortSignal.timeout(5000)
+    })
+    return response.ok && (await response.json()).revoked === true
+  } catch {
+    return false
+  }
+}
+
+/** Is the host there and willing, with the reason a missing health answer is missing. */
+export async function checkModelHostDetailed(
   settings: ModelHostSettings,
   fetchFn: typeof fetch = fetch,
   options: { forceRefresh?: boolean } = {}
-): Promise<ModelHostHealth | null> {
+): Promise<ModelHostCheckResult> {
   let base: string
-  try { base = normalizeBase(settings.url) } catch { return null }
-  if (!base) return null
+  try { base = normalizeBase(settings.url) } catch {
+    return { health: null, failure: { kind: 'invalid-url', message: 'The Model Host address is invalid or must use HTTPS.' } }
+  }
+  if (!base) return { health: null, failure: null }
 
   const key = `${base}\n${settings.token}`
   const now = Date.now()
   if (!options.forceRefresh && cachedHealth?.key === key && cachedHealth.expiresAt > now) {
-    return cachedHealth.health
+    return { health: cachedHealth.health, failure: null }
   }
   if (!options.forceRefresh && pendingHealth?.key === key) return pendingHealth.result
 
-  const result = (async () => {
-    let health: ModelHostHealth | null = null
+  const result: Promise<ModelHostCheckResult> = (async () => {
+    const failed = (failure: ModelHostCheckFailure): ModelHostCheckResult => {
+      if (cachedHealth?.key === key) cachedHealth = null
+      return { health: null, failure }
+    }
     try {
       const response = await ((url: string, init: RequestInit) => modelHostFetch(url, init, fetchFn))(`${base}/health`, {
         redirect: 'error',
@@ -123,15 +211,40 @@ export async function checkModelHost(
         headers: settings.token ? { authorization: `Bearer ${settings.token}` } : {},
         signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
       })
-      if (response.ok) {
-        const candidate = (await response.json()) as ModelHostHealth
-        if (Array.isArray(candidate.capabilities)) health = candidate
+      if (!response.ok) {
+        const status = response.status
+        if (status === 408 || status === 504) {
+          return failed({ kind: 'timeout', status, message: `The Model Host health check timed out (HTTP ${status}).` })
+        }
+        if (status === 401 || status === 403) {
+          return failed({
+              kind: 'http-auth',
+              status,
+              message: status === 401
+                ? 'The Model Host rejected this pairing token (HTTP 401). Pair this computer again.'
+                : 'The Model Host denied this paired request (HTTP 403). Check its pairing permissions.',
+            })
+        }
+        if (status >= 500) {
+          return failed({ kind: 'http-server', status, message: `The Model Host returned an HTTP ${status} server error.` })
+        }
+        return failed({ kind: 'http', status, message: `The Model Host returned HTTP ${status}.` })
       }
-    } catch {
-      // An unavailable host is an ordinary fallback condition.
+      let payload: unknown
+      try {
+        payload = await response.json()
+      } catch {
+        return failed({ kind: 'invalid-json', status: response.status, message: 'The Model Host returned invalid JSON for its health check.' })
+      }
+      const health = parseHealth(payload)
+      if (!health) {
+        return failed({ kind: 'invalid-response', status: response.status, message: 'The Model Host health response does not match its protocol.' })
+      }
+      cachedHealth = { key, health, expiresAt: Date.now() + MODEL_HOST_HEALTH_CACHE_MS }
+      return { health, failure: null }
+    } catch (error) {
+      return failed(modelHostCheckFailureFromError(error))
     }
-    cachedHealth = { key, health, expiresAt: Date.now() + MODEL_HOST_HEALTH_CACHE_MS }
-    return health
   })()
 
   pendingHealth = { key, result }
@@ -139,6 +252,21 @@ export async function checkModelHost(
     if (pendingHealth?.result === result) pendingHealth = null
   })
   return result
+}
+
+/**
+ * Is the host there and willing?
+ *
+ * Returns null rather than throwing, preserving the long-standing caller
+ * contract. Callers that need to explain unavailability can use the detailed
+ * variant above.
+ */
+export async function checkModelHost(
+  settings: ModelHostSettings,
+  fetchFn: typeof fetch = fetch,
+  options: { forceRefresh?: boolean } = {}
+): Promise<ModelHostHealth | null> {
+  return (await checkModelHostDetailed(settings, fetchFn, options)).health
 }
 
 /** Trade a code shown on the host for a token this machine keeps. */
@@ -205,6 +333,25 @@ export async function setModelHostStepAside(
   fetchFn: typeof fetch = fetch
 ): Promise<void> {
   await putToHost(settings, '/settings/step-aside', { value }, fetchFn)
+}
+
+export async function manageModelHost(
+  settings: ModelHostSettings,
+  request?: import('../../../src/shared/model-host-status').ModelHostSettingsPatch |
+    { action: import('../../../src/shared/model-host-status').ModelHostControl },
+  fetchFn: typeof fetch = fetch
+): Promise<import('../../../src/shared/model-host-status').ModelHostControlReport> {
+  const action = request && 'action' in request
+  try {
+    return await callHost(settings, action ? 'POST' : request ? 'PUT' : 'GET',
+      action ? '/v1/host-control' : '/v1/host-settings',
+      request ? JSON.stringify(request) : undefined, fetchFn, HEALTH_TIMEOUT_MS * 5)
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('The host is older')) {
+      throw new Error('Update the Model Host to a version supporting backend and admission controls.', { cause: error })
+    }
+    throw error
+  }
 }
 
 async function callHost<T>(
@@ -362,6 +509,7 @@ export async function diarizeOnModelHost(
   options: {
     timeoutMs: number
     shouldContinue?: () => boolean
+    waitWhileHostBusy?: boolean
     /** The voice model the library needs; the host runs this one, with no fallback. */
     model?: string
     recordingId?: string
@@ -381,10 +529,14 @@ export async function diarizeOnModelHost(
     const { remoteJobCheckpoints } = await import('./remote-job-checkpoints')
     return await runRemoteWorkerJob({ recordingId: options.recordingId, path: audioPath, base, token: settings.token,
       model: options.model || 'pyannote/speaker-diarization-3.1', timeoutMs: options.timeoutMs,
-      shouldContinue: options.shouldContinue, store: remoteJobCheckpoints(options.recordingId), fetchFn }) as AcousticWorkerResult
+      shouldContinue: options.shouldContinue, store: remoteJobCheckpoints(options.recordingId), fetchFn,
+      waitWhileHostBusy: options.waitWhileHostBusy }) as AcousticWorkerResult
   }
   if (!health.capabilities.includes('diarize')) {
     throw new ModelHostUnavailableError('The model host cannot diarize; its setup has not finished.')
+  }
+  if (health.state === 'busy' && options.waitWhileHostBusy === false) {
+    throw new ModelHostUnavailableError('The model host is busy; this task does not wait.')
   }
   // `busy` passes: it may be a cached answer from a job that has finished (the backlog sends
   // the next recording two seconds after the last one), and the job endpoint answers 429 when
@@ -395,7 +547,9 @@ export async function diarizeOnModelHost(
     )
   }
 
+  if (options.shouldContinue && !options.shouldContinue()) throw new ModelHostUnavailableError('Diarization cancelled before upload.')
   const audio = await readFile(audioPath)
+  if (options.shouldContinue && !options.shouldContinue()) throw new ModelHostUnavailableError('Diarization cancelled before upload.')
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs)
   // An exclusion committed while the upload is in flight has to stop it: the

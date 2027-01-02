@@ -118,6 +118,20 @@ describe('transcript content editing IPC', () => {
     expect(result.data.segments).toEqual(request.segments)
   })
 
+  it('stops a directed RAG retry when the transcript changes during embedding', async () => {
+    registerTranscriptsHandlers()
+    vectorStore.indexTranscript.mockImplementationOnce(async (_text, options) => {
+      expect(options.shouldGenerate()).toBe(true)
+      db.queryOne.mockReturnValue({ full_text: 'A newer saved revision' })
+      expect(options.shouldGenerate()).toBe(false)
+      expect(options.shouldPersist()).toBe(false)
+      return 0
+    })
+
+    const result = await handlerFor('transcripts:reindex')?.({} as never, { recordingId: 'rec-1' })
+    expect(result).toMatchObject({ success: true, data: { indexedChunks: 0 } })
+  })
+
   it('Retry RAG preserves every existing partition on failure and accepts already-current chunks', async () => {
     registerTranscriptsHandlers()
     vectorStore.indexTranscript.mockRejectedValueOnce(new Error('host unavailable'))
@@ -156,6 +170,20 @@ describe('transcript content editing IPC', () => {
       'Voice ABC: Aló Aló, Sorry recién te leo',
       expect.objectContaining({ recordingId: 'rec-1' })
     )
+  })
+
+  it('rejects publication from an edit superseded during indexing', async () => {
+    vectorStore.indexTranscript.mockImplementationOnce(async (text, options) => {
+      db.queryOne.mockReturnValue({ full_text: text })
+      expect(options.shouldGenerate()).toBe(true)
+      db.queryOne.mockReturnValue({ full_text: 'A newer saved edit' })
+      expect(options.shouldGenerate()).toBe(false)
+      expect(options.shouldPersist()).toBe(false)
+      return 0
+    })
+    registerTranscriptsHandlers()
+    await handlerFor('transcripts:updateContent')?.({} as never, request)
+    expect(vectorStore.indexTranscript).toHaveBeenCalledTimes(1)
   })
 
   it('checks the saved lines again, so a fixed time clears its warning', async () => {

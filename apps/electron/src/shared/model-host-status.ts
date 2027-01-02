@@ -9,6 +9,46 @@
 
 export type ModelHostStepAside = 'any-use' | 'games' | 'never'
 
+export type ModelHostBackend = 'automatic' | 'cpu' | 'cuda' | 'vulkan'
+export type ModelHostTemporaryAudio = 'erase' | 'recover-interrupted'
+export interface ModelHostSettingsPatch {
+  backend?: ModelHostBackend
+  cpuPercent?: number
+  minCudaFreeMiB?: number
+  temporaryAudio?: ModelHostTemporaryAudio
+}
+
+export type ModelHostControl = 'pause-admission' | 'resume-admission'
+
+export interface ModelHostEngineOffer {
+  stage: string
+  model: string
+  backend: Exclude<ModelHostBackend, 'automatic'>
+  revision: string | null
+  testedAt: string | null
+  permitted: boolean
+  limits?: Record<string, number>
+}
+
+export interface ModelHostComputeSettings {
+  version: 1
+  backend: ModelHostBackend
+  supportedBackends: ModelHostBackend[]
+  cpuPercent: number
+  workerThreads: number
+  parallelJobs: number
+  admissionPaused: boolean
+  temporaryAudio?: ModelHostTemporaryAudio
+  minCudaFreeMiB?: number
+  modelStorage?: { path: string; freeBytes: number | null; totalBytes: number | null }
+  engines: ModelHostEngineOffer[]
+}
+
+export interface ModelHostControlReport {
+  settings: ModelHostComputeSettings
+  state: ModelHostHealthReport['state']
+}
+
 export interface ModelHostSetupReport {
   /** The host runs the voice model once, with the token HiDock sent, before it diarizes. */
   status: 'needs-token' | 'not-validated' | 'validating' | 'repairing' | 'ready' | 'failed'
@@ -18,8 +58,15 @@ export interface ModelHostSetupReport {
 
 export interface ModelHostHealthReport {
   semanticEmbedding?: { ready: boolean; model?: string; dimensions?: number; spaceId?: string }
+  generationUsesConfiguredProfiles?: boolean
+  generationProfiles?: Partial<Record<'speed' | 'precision', { ready: boolean }>>
   textGeneration?: { ready: boolean; model?: string; modelVersion?: string; maxContextTokens?: number; maxOutputTokens?: number }
   realtimeAsrModels?: string[]
+
+  realtimeAsrStereoModels?: string[]
+  hostSettings?: ModelHostComputeSettings
+  providerAccess?: { huggingFace: boolean }
+  modelManagement?: { asr: boolean; semantic: boolean; realtime: boolean; generation: boolean }
   protocolVersion?: number
   telemetry?: import('./pipeline-telemetry').HostResourceSnapshot
   version: string
@@ -101,8 +148,8 @@ export function describeModelHost(status: ModelHostStatus): ModelHostSentence {
     switch (setup.status) {
       case 'needs-token':
         return status.hasHfToken
-          ? { tone: 'paused', text: `${name} is waiting for the Hugging Face token from this computer. Press Check to send it.` }
-          : { tone: 'off', text: `${name} needs a Hugging Face token and this computer has none. Add it in Settings > Secrets.` }
+          ? { tone: 'paused', text: `${name} is waiting for the Hugging Face token from this computer. Grant access in Processing > Computers.` }
+          : { tone: 'off', text: `${name} needs a Hugging Face token and this computer has none. Add it in Settings > Secrets and grant access in Processing > Computers.` }
       case 'failed':
         return { tone: 'off', text: `${name} could not run the voice model: ${setup.reason || 'no reason given'}. ${unavailable}` }
       case 'repairing':

@@ -1,3 +1,4 @@
+import { LiveAudioStatusPanel } from '@/components/LiveAudioStatusPanel'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { Usb, Download, RefreshCw, HardDrive, Mic, AlertCircle, Radio, Battery, Bluetooth, Play, Pause, Square, X, Terminal, ChevronDown, ChevronUp, Check, Copy, RotateCcw, Trash2, Loader2, Activity } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -11,6 +12,7 @@ import {
 import { Progress } from '@/components/ui/progress'
 import { toast } from '@/components/ui/toaster'
 import { Working, WorkingValue, BusyIcon } from '@/components/ui/working'
+import { liveDefaultProvider, readProcessingTaskSettings } from '@/shared/processing-task-settings'
 import { useAppStore } from '@/store/useAppStore'
 import { hasDeviceFile, type DeviceOnlyRecording, type BothLocationsRecording } from '@/types/unified-recording'
 import { useUnifiedRecordings } from '@/hooks/useUnifiedRecordings'
@@ -171,14 +173,15 @@ export function Device() {
     Array<{ channel: 0 | 1 | null; text: string }>
   >([])
   const [transcribeLive, setTranscribeLive] = useState(false)
-  const [liveProvider, setLiveProvider] = useState<'gemini-live' | 'remote-nemotron'>('gemini-live')
+  const [liveProvider, setLiveProvider] = useState<ReturnType<typeof liveDefaultProvider>>('gemini-live')
+  const [liveManaged, setLiveManaged] = useState(false)
   const [liveLanguage, setLiveLanguage] = useState<'en' | 'es'>('es')
   const [remoteLiveAvailable, setRemoteLiveAvailable] = useState(false)
   const refreshLiveCapability = async () => {
     try {
       const result = await window.electronAPI.modelHost.status()
       setRemoteLiveAvailable(result?.success === true &&
-        result.status?.health?.realtimeAsrModels?.includes('nvidia/nemotron-3.5-asr-streaming-0.6b') === true)
+        result.status?.health?.realtimeAsrStereoModels?.includes('nvidia/nemotron-3.5-asr-streaming-0.6b') === true)
     } catch { setRemoteLiveAvailable(false) }
   }
   useEffect(() => { void refreshLiveCapability() }, [])
@@ -347,7 +350,10 @@ export function Device() {
         // config:get IPC returns Result wrapper { success, data }
         const config = result?.success ? result.data : result
         if (mounted) {
-          setLiveProvider(config?.transcription?.liveTranscriptionProvider === 'remote-nemotron' ? 'remote-nemotron' : 'gemini-live')
+          const liveTask = readProcessingTaskSettings(config?.processingTasks, 'liveAudio')
+          setLiveProvider(liveDefaultProvider(config?.transcription ?? {}, config?.processingTasks))
+          setLiveManaged(Boolean(config?.transcription?.processingDestination || liveTask.execution ||
+            liveTask.streamingEngine === 'nemotron'))
           setLiveLanguage(config?.transcription?.liveTranscriptionLanguage === 'en' ? 'en' : 'es')
           // Auto-connect - must be loaded here because service loads async and
           // useState may have captured the default before config loaded
@@ -1712,15 +1718,18 @@ export function Device() {
                   <div className="flex flex-wrap gap-4">
                     <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={saveLiveRecording} disabled={realtimeActive} onChange={event => setSaveLiveRecording(event.target.checked)} />Save stereo WAV locally</label>
                     <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={transcribeLive} disabled={realtimeActive} onChange={event => setTranscribeLive(event.target.checked)} />Enable live transcription</label>
-                    <select aria-label="Live transcription provider" disabled={realtimeActive} value={liveProvider}
+                    <select aria-label="Live transcription provider" disabled={realtimeActive || liveManaged} value={liveProvider}
                       onChange={async event => {
                         const value = event.target.value as 'gemini-live' | 'remote-nemotron'
                         try { const result = await window.electronAPI.config.updateSection('transcription', { liveTranscriptionProvider: value }); if (result?.success === false) throw Error('Save failed'); setLiveProvider(value) }
                         catch { setError('Could not save live transcription provider') }
                       }} className="rounded border bg-background p-1 text-sm">
+                      {liveProvider === 'local-nemotron' &&
+                        <option value="local-nemotron" disabled>Local stereo unavailable</option>}
                       <option value="gemini-live">Gemini Live</option>
                       <option value="remote-nemotron" disabled={!remoteLiveAvailable}>Remote worker · Nemotron Live{remoteLiveAvailable ? '' : ' (unavailable)'}</option>
                     </select>
+                    {liveManaged && <span className="text-xs text-muted-foreground">Managed in Settings → Processing</span>}
                     {liveProvider === 'remote-nemotron' && <select aria-label="Live transcription language" disabled={realtimeActive}
                       value={liveLanguage} onChange={async event => {
                         const value = event.target.value as 'en' | 'es'
@@ -1730,7 +1739,7 @@ export function Device() {
                       <option value="es">Español</option><option value="en">English</option>
                     </select>}
                     <button type="button" disabled={realtimeActive} onClick={() => void refreshLiveCapability()} className="text-xs underline">Refresh live availability</button>
-                    {liveProvider === 'remote-nemotron' && <p className="text-xs text-muted-foreground">Requires validated remote live support. Audio channels are mixed; speakers are not identified.</p>}
+                    {liveProvider === 'remote-nemotron' && <p className="text-xs text-muted-foreground">Both tracks stay separate. Track labels identify sources, not people.</p>}
                   </div>
                   {/* Status indicator */}
                   <div className="flex items-center justify-between p-4 border rounded-lg">
@@ -1811,6 +1820,7 @@ export function Device() {
                     {audioDiagnostics.session.transcriptionError && <p role="alert">Transcription: {audioDiagnostics.session.transcriptionError}</p>}
                   </div>}
                   {realtimeActive && !observingOtherOwner && audioDiagnostics?.session.sessionId && <DeviceRecordingMarkers subject={{ kind: 'session', id: audioDiagnostics.session.sessionId }} />}
+                  {(realtimeActive || audioDiagnostics?.lastSessionId) && <LiveAudioStatusPanel />}
                   {(transcribeLive && realtimeActive || liveTranscriptionFinal.length > 0) && (
                     <div className="rounded-lg border bg-muted/30 p-4" aria-live="polite">
                       <div className="mb-2 flex items-center justify-between gap-3">

@@ -143,10 +143,15 @@ export function registerBrainsHandlers(): void {
   // A null id clears the override (task falls back to the default brain).
   ipcMain.handle('brains:setTaskRouting', async (_e, args: { task: BrainTask; id: BrainId | null }) => {
     const { task, id } = args ?? ({} as { task: BrainTask; id: BrainId | null })
+    if (task === 'graphExtract' && id !== null && id !== 'model-host-generate') {
+      throw new Error('Select Paired Model Host or clear the knowledge graph extraction route.')
+    }
     const current = getConfig().brains
     let generationBinding: { modelVersion: string } | undefined
     if (id === 'model-host-generate') {
-      if (!['chat', 'outputs', 'suggestions', 'summary'].includes(task)) throw new Error('Managed generation only supports text roles')
+      if (!['chat', 'outputs', 'suggestions', 'summary', 'graphExtract'].includes(task)) {
+        throw new Error('Managed generation only supports text roles')
+      }
       generationBinding = { modelVersion: (await readRemoteGenerationCapability()).modelVersion }
     }
     let binding = current.modelHostEmbedding

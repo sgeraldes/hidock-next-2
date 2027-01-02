@@ -191,6 +191,27 @@ describe('routes', () => {
     expect(res.statusCode).toBe(401)
   })
 
+  it('revokes only the caller and never silently reopens pairing after restart', async () => {
+    let saved
+    deps.pairing = new PairingStore({ save: (tokens, meta) => { saved = { tokens, ...meta } } })
+    const issue = () => 'Bearer ' + deps.pairing.redeem(deps.pairing.openPairing()).token
+    const a = issue(), b = issue()
+    const remove = async (authorization, local = true) => {
+      const res = response()
+      await createHandler(deps)(request({ method: 'DELETE', url: '/v1/pairing/self', local, headers: { authorization } }), res)
+      return res.statusCode
+    }
+    expect(await remove(a, false)).toBe(426)
+    expect(await remove(a)).toBe(200)
+    expect(await remove(a)).toBe(401)
+    expect(deps.pairing.accepts(b)).toBe(true)
+    expect(new PairingStore({ persisted: saved }).accepts(a)).toBe(false)
+    expect(await remove(b)).toBe(200)
+    const restored = new PairingStore({ persisted: saved })
+    restored.startAutomatic()
+    expect(restored.automatic().open).toBe(false)
+  })
+
   it('refuses work while paused, and says why', async () => {
     const { token } = deps.pairing.redeem(deps.pairing.openPairing())
     await deps.state.apply('start')

@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { createPortal } from 'react-dom'
 import {
   X,
   Download,
@@ -47,11 +48,10 @@ import {
   countActiveDownloads,
   mergeDownloadQueues,
   splitBySession,
-  recordingForDownload,
+  indexOperationRecordings,
   operationLabel
 } from './operationHistory'
 import { isRetryableDownloadItem } from '@/hooks/useDownloadOrchestrator'
-import type { UnifiedRecording } from '@/types/unified-recording'
 import { toast } from '@/components/ui/toaster'
 import { isFeatureOffThisRun } from '@/lib/bootFeatures'
 import { appLocale } from '@/lib/locale'
@@ -200,6 +200,7 @@ export function OperationsPanel({ sidebarOpen }: OperationsPanelProps) {
   const pauseLabel = queuePauseLabel(pauseReason)
   const applyQueueState = useTranscriptionStore((s) => s.applyQueueState)
   const recordings = useUnifiedRecordings()
+  const recordingIndex = useMemo(() => indexOperationRecordings(recordings), [recordings])
   const { cancelTranscription, cancelDownload, cancelAllDownloads, retryFailedDownloads } = useOperations()
 
   const overlayOpen = useOperationsOverlayOpen()
@@ -262,24 +263,24 @@ export function OperationsPanel({ sidebarOpen }: OperationsPanelProps) {
   // a meeting must not silently redirect this control to a different surface.
   // A normal push preserves the page the user came from in browser history.
   const goToSource = useCallback((item: TranscriptionItem) => {
-    const rec = recordings.find((r) => r.id === item.recordingId)
+    const rec = recordingIndex.byId.get(item.recordingId)
     if (!rec) {
       toast.warning('Source unavailable', 'This source is no longer in the Library.')
       return
     }
     navigate('/library', { state: { selectedId: rec.id, focusProcessing: true } })
     closeOverlay()
-  }, [recordings, navigate, closeOverlay])
+  }, [recordingIndex, navigate, closeOverlay])
 
   const goToDownloadSource = useCallback((filename: string) => {
-    const rec = recordings.find((r) => r.filename === filename || ('deviceFilename' in r && r.deviceFilename === filename))
+    const rec = recordingIndex.byFilename.get(filename)
     if (!rec) {
       toast.warning('Source unavailable', 'This file is no longer available in the Library.')
       return
     }
     navigate('/library', { state: { selectedId: rec.id } })
     closeOverlay()
-  }, [recordings, navigate, closeOverlay])
+  }, [recordingIndex, navigate, closeOverlay])
 
   const clearFinishedDownloads = useCallback(async () => {
     await window.electronAPI.downloadService.clearCompleted()
@@ -308,6 +309,10 @@ export function OperationsPanel({ sidebarOpen }: OperationsPanelProps) {
   if (!hasDownloads && !hasFailedDownloads && !hasTranscriptions && downloadHistory.earlier.length === 0 && !processingPaused && !pauseReason) return null
 
   const activeTranscriptions = transcriptionStats.processing + transcriptionStats.pending
+  const transcriptionWorkLabel = [
+    transcriptionStats.processing > 0 ? `${transcriptionStats.processing} transcribing` : null,
+    transcriptionStats.pending > 0 ? `${transcriptionStats.pending} queued` : null
+  ].filter(Boolean).join(' · ')
   const transcriptionHistory = splitBySession(
     Array.from(transcriptionQueue.values())
       .filter((i) => i.status !== 'completed')
@@ -327,7 +332,7 @@ export function OperationsPanel({ sidebarOpen }: OperationsPanelProps) {
       earlierItems={transcriptionHistory.earlier}
       earlierDownloads={downloadHistory.earlier}
       onClearEarlier={clearEarlierFailures}
-      recordings={recordings}
+      recordingIndex={recordingIndex}
       paused={processingPaused}
       transcriptionPaused={transcriptionPaused}
       onTogglePause={toggleProcessing}
@@ -355,7 +360,7 @@ export function OperationsPanel({ sidebarOpen }: OperationsPanelProps) {
           <button
             type="button"
             onClick={openOverlay}
-            aria-label={`Operations: ${pauseLabel ? `${pauseLabel}, ` : ''}${activeTranscriptions} transcribing${errorCount ? `, ${errorCount} error(s)` : ''}`}
+            aria-label={`Operations: ${pauseLabel ? `${pauseLabel}, ` : ''}${transcriptionWorkLabel || '0 transcribing'}${errorCount ? `, ${errorCount} error(s)` : ''}`}
             className="relative flex w-full flex-col items-center gap-1 rounded-md py-1 text-slate-300 hover:bg-slate-800"
           >
             {pauseLabel && (
@@ -390,7 +395,7 @@ export function OperationsPanel({ sidebarOpen }: OperationsPanelProps) {
   const primaryLabel =
     pauseLabel ? pauseLabel :
     activeTranscriptions > 0
-      ? `${activeTranscriptions} transcribing`
+      ? transcriptionWorkLabel
       : hasDownloads
         ? `${activeDownloadCount} downloading`
         : errorCount > 0
@@ -453,7 +458,7 @@ interface OperationsOverlayProps {
   earlierItems: TranscriptionItem[]
   earlierDownloads: DownloadQueueEntry[]
   onClearEarlier: (transcriptionIds: string[], downloadFilenames: string[]) => Promise<void>
-  recordings: UnifiedRecording[]
+  recordingIndex: ReturnType<typeof indexOperationRecordings>
   /** Downloads or transcriptions paused (the combined switch). */
   paused: boolean
   /** Transcription queue alone, for the retry toast wording. */
@@ -482,7 +487,7 @@ function OperationsOverlay({
   earlierItems,
   earlierDownloads,
   onClearEarlier,
-  recordings,
+  recordingIndex,
   paused,
   transcriptionPaused,
   onTogglePause,
@@ -536,7 +541,7 @@ function OperationsOverlay({
 
   useEffect(() => {
     if (!open) return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    const onKey = (e: KeyboardEvent) => { if (!e.defaultPrevented && e.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [open, onClose])
@@ -550,14 +555,11 @@ function OperationsOverlay({
   const terminalDownloadCount = downloads.filter((item) => ['failed', 'cancelled', 'completed'].includes(item.status)).length
   const retryableDownloadCount = downloads.filter((item) => {
     if (!isRetryableDownloadItem(item)) return false
-    return recordings.some((recording) =>
-      recording.filename === item.filename
-      || ('deviceFilename' in recording && recording.deviceFilename === item.filename)
-    )
+    return recordingIndex.byFilename.has(item.filename)
   }).length
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="Operations detail">
+  return createPortal(
+    <div className="titlebar-no-drag fixed inset-0 z-50 flex items-center justify-center p-6" role="dialog" aria-modal="true" aria-label="Operations detail">
       <button type="button" aria-label="Close" className="absolute inset-0 bg-black/50" onClick={onClose} />
       <div className="relative z-10 flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-slate-700 bg-slate-900 text-slate-100 shadow-2xl">
         {pauseLabel && (
@@ -652,7 +654,7 @@ function OperationsOverlay({
                   </h3>
                   <ul className="space-y-1">
                     {downloads.map((dl) => {
-                      const dlLabel = operationLabel(recordingForDownload(recordings, dl.filename))
+                      const dlLabel = operationLabel(recordingIndex.byFilename.get(dl.filename))
                       return (
                       <li key={`dl-${dl.filename}`} className="flex items-center gap-3 rounded-md px-2 py-2 hover:bg-slate-800">
                         {dl.status === 'cancelling' ? (
@@ -671,10 +673,7 @@ function OperationsOverlay({
                           </div>
                         </div>
                         {(() => {
-                          const sourceAvailable = recordings.some((recording) =>
-                            recording.filename === dl.filename
-                            || ('deviceFilename' in recording && recording.deviceFilename === dl.filename)
-                          )
+                          const sourceAvailable = recordingIndex.byFilename.has(dl.filename)
                           return (
                             <div className="flex shrink-0 items-center gap-1">
                               {sourceAvailable ? (
@@ -736,7 +735,7 @@ function OperationsOverlay({
                   </h3>
                   <ul className="space-y-1">
               {items.map((item) => {
-                const rec = recordings.find((r) => r.id === item.recordingId)
+                const rec = recordingIndex.byId.get(item.recordingId)
                 const title = operationLabel(rec)
                 const isPending = item.status === 'pending'
                 const isFailed = item.status === 'failed'
@@ -896,7 +895,7 @@ function OperationsOverlay({
                         <li key={`earlier-dl-${dl.filename}`} className="flex items-center gap-3 rounded-md px-2 py-1.5 text-slate-400">
                           <Download className="h-3.5 w-3.5 shrink-0 text-slate-500" />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-sm">{operationLabel(recordingForDownload(recordings, dl.filename))}</div>
+                            <div className="truncate text-sm">{operationLabel(recordingIndex.byFilename.get(dl.filename))}</div>
                             <div className="truncate text-[11px] text-slate-500">{downloadStatus(dl)}{dl.error ? ` · ${dl.error}` : ''}</div>
                           </div>
                         </li>
@@ -905,7 +904,7 @@ function OperationsOverlay({
                         <li key={`earlier-${item.id}`} className="flex items-center gap-3 rounded-md px-2 py-1.5 text-slate-400">
                           <Sparkles className="h-3.5 w-3.5 shrink-0 text-slate-500" />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-sm">{operationLabel(recordings.find((r) => r.id === item.recordingId))}</div>
+                            <div className="truncate text-sm">{operationLabel(recordingIndex.byId.get(item.recordingId))}</div>
                             <div className="truncate text-[11px] text-slate-500">
                               {formatOperationTime(item.completedAt) ?? 'Failed'}{item.error ? ` · ${item.error}` : ''}
                             </div>
@@ -920,7 +919,8 @@ function OperationsOverlay({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }
 

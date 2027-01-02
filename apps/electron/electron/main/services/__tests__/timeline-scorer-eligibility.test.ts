@@ -13,7 +13,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const mockGenerateContent = vi.fn(async () => ({
-  response: { text: () => '[{"i":0,"score":0.5}]' },
+  response: { text: () => '[{"i":0,"score":0.5},{"i":1,"score":0}]' },
 }))
 const mockGetGenerativeModel = vi.fn(() => ({ generateContent: mockGenerateContent }))
 vi.mock('@google/generative-ai', () => ({
@@ -103,7 +103,7 @@ describe('geminiWindowScorer leaves a ledger row (phase 2b)', () => {
   it('writes one completed row for the one provider call, with the model and the tokens the response reported', async () => {
     mockGenerateContent.mockResolvedValueOnce({
       response: {
-        text: () => '[{"i":0,"score":0.5}]',
+        text: () => '[{"i":0,"score":0.5},{"i":1,"score":0}]',
         usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 120, totalTokenCount: 1020 }
       }
     } as never)

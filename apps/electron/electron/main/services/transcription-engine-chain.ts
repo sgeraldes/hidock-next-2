@@ -15,12 +15,13 @@
 
 import {
   classifyTranscriptionError,
+  isProcessingTimeout,
   DEFAULT_RETRY_POLICY,
   nextRetry,
   type RetryPolicy,
   type TranscriptionErrorClass,
 } from './transcription-errors'
-import { DEFAULT_ENGINE_CHAIN_ENTRIES } from '../../../src/shared/transcription-engines'
+import { CPU_TRANSCRIPTION_ENTRY, DEFAULT_ENGINE_CHAIN_ENTRIES } from '../../../src/shared/transcription-engines'
 
 /**
  * One engine in the chain. `remote` runs on the paired Model Host, `local` on this computer.
@@ -67,6 +68,7 @@ export interface EngineAttempt {
   attempt: number
   outcome: AttemptOutcome
   errorClass?: TranscriptionErrorClass
+  automaticRetryAllowed?: boolean
   message?: string
   startedAt: string
   durationMs: number
@@ -93,11 +95,12 @@ export interface ChainDeps<T> {
 }
 
 export class EngineChainExhaustedError extends Error {
-  constructor(readonly attempts: EngineAttempt[], readonly lastError: unknown) {
+  constructor(readonly attempts: EngineAttempt[], readonly lastError: unknown, readonly automaticRetryAllowed = true) {
     super(
       'No transcription engine succeeded: ' +
         attempts.map((a) => `${a.engine} #${a.attempt} ${a.outcome}${a.errorClass ? ` (${a.errorClass})` : ''}`).join('; ') +
-        (lastError instanceof Error ? `. Last error: ${lastError.message}` : ''),
+        (lastError instanceof Error ? `. Last error: ${lastError.message}` : '') +
+        (automaticRetryAllowed ? '' : '; automatic retry disabled'),
       { cause: lastError }
     )
     this.name = 'EngineChainExhaustedError'
@@ -123,11 +126,13 @@ export async function runEngineChain<T>(
   const steps = settings.fallbackEnabled ? settings.chain : settings.chain.slice(0, 1)
   if (!steps.length) throw new Error('No transcription engine is configured')
   let lastError: unknown = null
+  let lastAttemptError: unknown = null
+  let automaticRetryAllowed = true
 
   // Checked between attempts only: the first run applies its own eligibility gates and
   // reports a cancelled outcome itself. A stop after a failure surfaces that failure.
   const stopped = () => attempts.length > 0 && !deps.shouldContinue()
-  for (const step of steps) {
+  for (const [index, step] of steps.entries()) {
     if (stopped()) throw lastError
     const label = engineLabel(step)
     const reason = await deps.unavailableReason(step)
@@ -137,6 +142,7 @@ export async function runEngineChain<T>(
       attempts.push(skipped)
       deps.record(skipped)
       lastError = new Error(reason)
+      if (step.provider === 'remote' && isProcessingTimeout(reason)) throw lastError
       continue
     }
     let waitedSeconds = 0
@@ -153,13 +159,18 @@ export async function runEngineChain<T>(
         return { result, engine: step, attempts }
       } catch (error) {
         lastError = error
+        lastAttemptError = error
         const classified = classifyTranscriptionError(error)
+        if (classified.sameEngineMayRetry === false) automaticRetryAllowed = false
         const failed: EngineAttempt = { engine: label, attempt, outcome: 'failed', errorClass: classified.class,
+          ...(classified.sameEngineMayRetry === false ? { automaticRetryAllowed: false } : {}),
           message: error instanceof Error ? error.message : String(error), startedAt: startedAt.toISOString(),
           durationMs: now().getTime() - startedAt.getTime(), waitedSeconds }
         attempts.push(failed)
         deps.record(failed)
-        if (!classified.nextEngineMayHelp) throw error
+        if (!classified.nextEngineMayHelp || ((step.provider === 'remote' ||
+          (step.provider === 'configured' && step.model !== 'gemini')) && isProcessingTimeout(error))) throw error
+        if (index < steps.length - 1 && (classified.class === 'transient' || classified.class === 'quota')) break
         const next = nextRetry(classified, attempt, settings.retryPolicy)
         if (!next.retry) break
         waitedSeconds = next.waitSeconds
@@ -167,7 +178,9 @@ export async function runEngineChain<T>(
       }
     }
   }
-  throw new EngineChainExhaustedError(attempts, lastError)
+  // Preserve the probe prohibition even if later engines fail or are unavailable.
+  // The durable queue stores the message, so it must carry this prohibition too.
+  throw new EngineChainExhaustedError(attempts, lastAttemptError ?? lastError, automaticRetryAllowed)
 }
 
 /** 'gemini', 'remote:<model>' or 'local:<model>' as stored in config.transcription.engineChain. */
@@ -192,7 +205,7 @@ export function chainSettingsFromConfig(transcription: {
   engineChain?: string[]
   engineRetries?: Partial<Record<TranscriptionErrorClass, number>>
   engineFallbackEnabled?: boolean
-}): ChainSettings {
+}, retrySelection?: 'transient' | 'manual' | null): ChainSettings {
   const configuredProvider = transcription.provider || 'gemini'
   const saved = (Array.isArray(transcription.engineChain) ? transcription.engineChain : [])
     .map((value) => (typeof value === 'string' ? parseEngineStep(value) : null))
@@ -219,10 +232,19 @@ export function chainSettingsFromConfig(transcription: {
       retries[name as TranscriptionErrorClass] = Math.max(0, Math.min(5, Math.floor(value)))
     }
   }
+  if (retrySelection) {
+    for (const errorClass of Object.keys(retries) as TranscriptionErrorClass[]) {
+      if (retrySelection === 'manual' || errorClass !== 'transient') retries[errorClass] = 0
+    }
+  }
+  const fallbackEnabled = retrySelection !== 'manual' && transcription.engineFallbackEnabled !== false
   return {
-    chain,
+    chain: !fallbackEnabled ? chain : [
+      ...chain.filter(step => formatEngineStep(step) !== CPU_TRANSCRIPTION_ENTRY),
+      ...chain.filter(step => formatEngineStep(step) === CPU_TRANSCRIPTION_ENTRY)
+    ],
     retryPolicy: { ...DEFAULT_RETRY_POLICY, retries },
-    fallbackEnabled: transcription.engineFallbackEnabled !== false,
+    fallbackEnabled,
   }
 }
 
@@ -234,4 +256,19 @@ export function chainSettingsFromConfig(transcription: {
 export function chainForRequest(settings: ChainSettings, explicitProvider: string | null | undefined): ChainSettings {
   if (!explicitProvider) return settings
   return { ...settings, chain: [{ provider: 'requested', model: explicitProvider }], fallbackEnabled: false }
+}
+
+/** Explicit destination for the unmatched recording route. No cloud fallback is added. */
+export function applyDefaultProcessingDestination(
+  settings: ChainSettings,
+  config: { processingDestination?: 'prefer-remote' | 'remote' | 'local' | null; remoteAsrModel?: string; modelHostLocalFallback?: boolean }
+): ChainSettings {
+  const destination = config.processingDestination
+  if (destination !== 'local' && destination !== 'remote' && destination !== 'prefer-remote') return settings
+  const remote: EngineStep = { provider: 'remote', model: config.remoteAsrModel }
+  const local = settings.chain.filter(step => step.provider === 'local')
+  if (!local.length) local.push({ provider: 'local', model: 'cpu' })
+  if (destination === 'local') return { ...settings, chain: local }
+  const fallbackEnabled = destination === 'prefer-remote' && config.modelHostLocalFallback === true && settings.fallbackEnabled
+  return { ...settings, fallbackEnabled, chain: fallbackEnabled ? [remote, ...local] : [remote] }
 }

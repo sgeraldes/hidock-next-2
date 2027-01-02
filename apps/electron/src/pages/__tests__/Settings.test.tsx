@@ -1,6 +1,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { SAVED_SECRET } from '@/shared/secret-fields'
 import { Settings } from '../Settings'
 
 const mockLoadConfig = vi.fn()
@@ -33,7 +34,7 @@ vi.mock('@/store/domain/useConfigStore', () => ({
           syncIntervalMinutes: 15,
           lastSyncAt: '2026-03-01T10:00:00Z'
         },
-        transcription: { geminiApiKey: 'AIzaTestKey12345', geminiModel: 'gemini-3-pro-preview' },
+        transcription: { geminiApiKey: SAVED_SECRET, geminiModel: 'gemini-3-pro-preview' },
         chat: { provider: 'gemini' as const },
         embeddings: { ollamaBaseUrl: 'http://localhost:11434' }
       },
@@ -90,6 +91,9 @@ global.window.electronAPI = {
       }
     }),
     openFolder: vi.fn()
+  },
+  recordings: {
+    getRoutingPolicy: vi.fn().mockResolvedValue({ success: true, data: { rules: [] } })
   },
   identity: {
     getQuestionCounts: vi.fn().mockResolvedValue({
@@ -313,7 +317,7 @@ describe('Settings Page', () => {
             lastSyncAt: '2026-03-01T10:00:00Z'
           },
           transcription: {
-            geminiApiKey: 'AIzaTestKey12345',
+            geminiApiKey: SAVED_SECRET,
             geminiModel: 'gemini-3-pro-preview',
             valueClassificationEnabled: false
           },
@@ -460,19 +464,40 @@ describe('Settings Page', () => {
     await waitFor(() => expect(input.value).toBe(''))
   })
 
-  it('shows one section at a time with the settings menu', () => {
+  it('shows one section at a time when navigating through Processing to Transcription', async () => {
     const onSectionChange = vi.fn()
-    render(<Settings section="calendar" onSectionChange={onSectionChange} />)
+    const { rerender } = render(<Settings section="calendar" onSectionChange={onSectionChange} />)
     expect(screen.getByRole('heading', { level: 2, name: 'Calendar' })).toBeInTheDocument()
-    expect(screen.getByRole('navigation', { name: 'Settings sections' })).toBeInTheDocument()
+    const nav = within(screen.getByRole('navigation', { name: 'Settings sections' }))
     // Only the Calendar page: its own controls, not other pages' (the ICS link
     // is in Connectors now).
     expect(screen.getByLabelText('Sync interval in minutes')).toBeInTheDocument()
     expect(screen.queryByLabelText(/ICS/i)).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Provider in use')).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Transcription' }))
-    expect(onSectionChange).toHaveBeenCalledWith('transcription')
+    const processing = nav.getByRole('button', { name: 'Processing' })
+    expect(processing).not.toHaveAttribute('aria-current')
+    expect(nav.queryByRole('button', { name: 'Transcription' })).not.toBeInTheDocument()
+    fireEvent.click(processing)
+    expect(onSectionChange).toHaveBeenLastCalledWith('processing')
+
+    rerender(<Settings section="processing" onSectionChange={onSectionChange} />)
+    expect(processing).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('button', { name: 'Tasks' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('heading', { level: 2, name: 'Processing' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Live audio' }))
+    expect(screen.getByLabelText('Live microphone channel')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Computers' }))
+    expect(screen.queryByLabelText('Sync interval in minutes')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Rules' }))
+    expect(onSectionChange).toHaveBeenLastCalledWith('transcription')
+
+    rerender(<Settings section="transcription" onSectionChange={onSectionChange} />)
+    expect(screen.getByRole('button', { name: 'Rules' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('heading', { level: 2, name: 'Processing' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { level: 2, name: 'Computers' })).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Sync interval in minutes')).not.toBeInTheDocument()
+    expect(await screen.findByText('Published policy loaded.')).toBeInTheDocument()
   })
 
   it('searches the menu and opens the first match on Enter', () => {

@@ -214,12 +214,12 @@ describe('OperationsPanel', () => {
     expect(screen.queryByText('1 downloading')).not.toBeInTheDocument()
   })
 
-  it('shows a compact "N transcribing" badge when transcriptions are active', () => {
+  it('separates transcriptions in progress from queued items', () => {
     vi.mocked(useTranscriptionStats).mockReturnValue({
       total: 2, completed: 0, failed: 0, processing: 1, pending: 1, aggregateProgress: 25
     })
     render(<OperationsPanel sidebarOpen={true} />)
-    expect(screen.getByText('2 transcribing')).toBeInTheDocument()
+    expect(screen.getByText('1 transcribing · 1 queued')).toBeInTheDocument()
     // The moving bar carries the state in its name; no sentence on screen.
     expect(screen.getByRole('status', { name: 'Transcribing, progress unavailable' })).toHaveAttribute(
       'title',

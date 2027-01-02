@@ -294,6 +294,8 @@ def main() -> int:
 
     token = get_hf_token()
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if os.environ.get("HIDOCK_HOST_REQUIRE_CUDA") == "1" and device != "cuda":
+        raise RuntimeError("CUDA is unavailable under the host execution policy")
     log(f"loading {args.model} on {device} (torch threads {torch.get_num_threads()})")
     actual_model = args.model
     try:

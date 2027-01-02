@@ -175,6 +175,13 @@ describe.runIf(process.platform === 'win32' && existsSync(POWERSHELL))('setup.ps
 
   const json = (value) => JSON.stringify(value)
 
+  it('retains processing restrictions and stereo evidence across upgrade', () => {
+    const policy = { executionBackend: 'cpu', admissionPaused: true, minCudaFreeMiB: 4096,
+      temporaryAudio: 'erase', generationBenchmarkRoot: host.root,
+      realtimeStereoAsrValidation: { channels: 2, testedAt: TESTED_AT } }
+    expect(merge(json(policy)).config).toMatchObject(policy)
+  })
+
   it('keeps the diarization proof the old whitelist dropped, and the service still accepts it', () => {
     const state = validatedState(host)
     const { config, result } = merge(json({ port: 8765, ...state }))

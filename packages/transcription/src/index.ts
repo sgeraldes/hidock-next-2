@@ -8,6 +8,18 @@ export type {
   TranscriptionUsageEvent,
 } from './engines/engine-interface.js'
 export { NoSpeechDetectedError, TranscriptionCancelledError } from './engines/engine-interface.js'
+export {
+  ProbeInconclusiveError,
+  classifyProbeProviderResult,
+  createValidatedNoWordsProof,
+  probeContextIdentity,
+} from './probe-contract.js'
+export type {
+  ProbeNoWordsProof,
+  ProbeNoWordsSchema,
+  ProbeProviderOutcome,
+  TranscriptionProbeContext,
+} from './probe-contract.js'
 
 // Engines
 export { CohereEngine } from './engines/cohere-engine.js'

@@ -1,3 +1,5 @@
+import type { ProbeNoWordsProof, TranscriptionProbeContext } from '../probe-contract.js'
+
 export interface TranscriptSegment {
   speaker: string
   text: string
@@ -29,6 +31,8 @@ export interface TranscriptionUsageEvent {
 
 export interface TranscribeOptions {
   source: 'mic' | 'system'
+  /** Opt-in probe identity. Normal transcription must leave this unset. */
+  probeContext?: TranscriptionProbeContext
   /** Aborts the active SDK request when the owner stops this queue item. */
   signal?: AbortSignal
   language?: string
@@ -87,9 +91,15 @@ export class TranscriptionCancelledError extends Error {
 
 /** A terminal content outcome returned when no intelligible speech exists. */
 export class NoSpeechDetectedError extends Error {
-  constructor(message = 'No intelligible speech was detected in the recording') {
+  readonly probeNoWordsProof?: ProbeNoWordsProof
+
+  constructor(
+    message = 'No intelligible speech was detected in the recording',
+    probeNoWordsProof?: ProbeNoWordsProof
+  ) {
     super(message)
     this.name = 'NoSpeechDetectedError'
+    this.probeNoWordsProof = probeNoWordsProof
   }
 }
 

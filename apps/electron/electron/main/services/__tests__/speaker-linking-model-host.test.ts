@@ -9,9 +9,13 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ProcessingTaskSelections } from '../../../../src/shared/processing-task-settings'
 
 const config = {
+  processingTasks: {} as ProcessingTaskSelections,
   transcription: {
+    localAsrDiarize: true,
+    speakerEngine: 'auto',
     speakerLinkingEnabled: true,
     remoteDiarizationModel: 'pyannote/speaker-diarization-3.1',
     speakerLinkingTimeoutSeconds: 600,
@@ -65,6 +69,10 @@ beforeEach(() => {
   space = null
   otherModels = { clusters: 0, anchored: 0 }
   queriesSeen.length = 0
+  config.processingTasks = {}
+  config.transcription.localAsrDiarize = true
+  config.transcription.speakerLinkingEnabled = true
+  config.transcription.speakerEngine = 'auto'
   config.transcription.remoteDiarizationModel = 'pyannote/speaker-diarization-3.1'
   config.transcription.modelHostUrl = ''
   config.transcription.modelHostToken = ''
@@ -79,6 +87,29 @@ afterEach(() => {
 })
 
 describe('where a recording gets diarized', () => {
+  it.each(['wait', 'stop'] as const)('sends %s to the host and forbids local fallback under remote policy', async whenBusy => {
+    config.transcription.modelHostUrl = 'https://fixture'
+    config.transcription.modelHostLocalFallback = true
+    config.transcription.speakerEngine = 'pyannote-local'
+    config.processingTasks = { speakerDiarization: { execution: 'remote', whenBusy } }
+    const local = vi.fn().mockResolvedValue(LOCAL)
+    const remote = vi.fn().mockRejectedValue(new ModelHostUnavailableError('Host busy'))
+    await expect(diarize('sample.wav', () => true, 3, { local, remote, localOnly: true, recordingId: 'sample' }))
+      .rejects.toThrow('Host busy')
+    expect(remote).toHaveBeenCalledWith('sample.wav', expect.anything(), expect.objectContaining({ waitWhileHostBusy: whenBusy === 'wait' }))
+    expect(local).not.toHaveBeenCalled()
+  })
+
+  it.each(['localAsrDiarize', 'speakerLinkingEnabled', 'speakerEngine'] as const)('does not bypass %s', async key => {
+    Object.assign(config.transcription, { [key]: key === 'speakerEngine' ? 'off' : false })
+    config.processingTasks = { speakerDiarization: { execution: 'remote' } }
+    const local = vi.fn()
+    const remote = vi.fn()
+    await expect(diarize('sample.wav', () => true, 3, { local, remote })).rejects.toThrow('turned off')
+    expect(local).not.toHaveBeenCalled()
+    expect(remote).not.toHaveBeenCalled()
+  })
+
   it.each([undefined, 'running', 'queued', 'cleanup-failed'])('blocks opted-in fallback with unresolved durable state %s', async observedStatus => {
     config.transcription.modelHostUrl = 'https://gamestation:8766'
     config.transcription.modelHostLocalFallback = true

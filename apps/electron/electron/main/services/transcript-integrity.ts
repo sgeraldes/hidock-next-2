@@ -21,6 +21,8 @@
  */
 
 import { IMPOSSIBLE_WORDS_PER_SECOND } from './value-thresholds'
+import { splitOnInlineTurns } from '../../../src/shared/inline-turns'
+import type { TimingSegment } from '../../../src/shared/transcript-timing'
 import {
   CRAMPED_MIN_WORDS,
   CRAMPED_WORDS_PER_SECOND,
@@ -28,7 +30,8 @@ import {
   countWords,
   duplicateGroups,
   lineIssues,
-  timingRanges
+  timingRanges,
+  verifiedSourceChannel
 } from '../../../src/shared/transcript-line-issues'
 
 // The per-line rules live in src/shared so the transcript viewer marks exactly
@@ -74,9 +77,12 @@ export interface TranscriptIntegrity {
  * against the audio profile too (3-oct-2026). 4: the line out of order is
  * flagged instead of its ordered neighbour, consecutive out-of-order lines are
  * one shifted section (mistimed_run), and lines written twice are flagged
- * (duplicate_line) (25-nov-2026).
+ * (duplicate_line) (25-nov-2026). 5: both rule sets that shipped as 4 at once:
+ * the 25-nov rules on main, and the local build's rule that turns from distinct
+ * verified source channels are not timed against each other (17-oct-2026). The
+ * owner's library holds results stamped 4 by that local build (27-nov-2026).
  */
-export const INTEGRITY_VERSION = 4
+export const INTEGRITY_VERSION = 5
 
 /** Above this over a whole recording, the text does not fit in the audio. */
 export const MAX_WORDS_PER_AUDIO_SECOND = IMPOSSIBLE_WORDS_PER_SECOND
@@ -148,6 +154,7 @@ interface Line {
   start: number | null
   end: number | null
   text: string
+  sourceChannel: number | null
   speaker?: string | null
   timingHidden?: boolean
 }
@@ -162,13 +169,22 @@ function toLines(speakersJson: string | null | undefined): Line[] {
   }
   if (!Array.isArray(parsed)) return []
   const lines: Line[] = []
-  for (const raw of parsed) {
+  const expanded = parsed.flatMap(raw => raw && typeof raw === 'object' &&
+    typeof raw.start === 'number' && typeof raw.text === 'string'
+    ? splitOnInlineTurns(raw as TimingSegment) : [raw])
+  for (const raw of expanded) {
     if (!raw || typeof raw !== 'object') continue
     const seg = raw as Record<string, unknown>
     const start = typeof seg.start === 'number' && Number.isFinite(seg.start) ? seg.start : null
     const end = typeof seg.end === 'number' && Number.isFinite(seg.end) ? seg.end : null
-    lines.push({ start, end, text: typeof seg.text === 'string' ? seg.text : '',
-      speaker: typeof seg.speaker === 'string' ? seg.speaker : null, timingHidden: seg.timingHidden === true })
+    lines.push({
+      start,
+      end,
+      text: typeof seg.text === 'string' ? seg.text : '',
+      sourceChannel: verifiedSourceChannel(seg.sourceChannel),
+      speaker: typeof seg.speaker === 'string' ? seg.speaker : null,
+      timingHidden: seg.timingHidden === true
+    })
   }
   return lines
 }
@@ -181,7 +197,9 @@ function plural(n: number, one: string, many: string): string {
 /**
  * Check one transcript. `speakersJson` is the stored segment array; the pace of
  * a line runs from its start to the next line's start, because that is the
- * only interval the transcriber actually stated.
+ * only interval the transcriber actually stated. Turns that carry a verified
+ * `sourceChannel` are judged against their own channel and their own stated end
+ * (see lineIssues), so simultaneous speech on two channels is not a defect.
  */
 export function assessTranscriptIntegrity(
   speakersJson: string | null | undefined,
@@ -259,12 +277,29 @@ export function assessTranscriptIntegrity(
       detail: `The transcript runs to ${formatClock(lastTime)}, but the audio ends at ${formatClock(audio)}.`,
     })
   }
-  if (audio !== null && words / audio > MAX_WORDS_PER_AUDIO_SECOND) {
+  // Parallel physical tracks can legitimately contain simultaneous speech.
+  // Grant separate pace budgets only when every line has a verified origin.
+  // Hidden lines stay stored but are left out of every derived count.
+  const shown = lines.filter(line => !line.timingHidden)
+  const channelGroups = new Map<number, Line[]>()
+  const allChannelsKnown = shown.length > 0 && shown.every(line => line.sourceChannel !== null)
+  if (allChannelsKnown) {
+    for (const line of shown) {
+      const channel = line.sourceChannel!
+      const group = channelGroups.get(channel) ?? []
+      group.push(line)
+      channelGroups.set(channel, group)
+    }
+  }
+  const wordGroups = allChannelsKnown ? [...channelGroups.values()] : [shown]
+  const maxSourceWords = Math.max(0, ...wordGroups.map(group => group.reduce((n, line) => n + countWords(line.text), 0)))
+  const paceScope = allChannelsKnown && channelGroups.size > 1 ? ' on one source channel' : ''
+  if (audio !== null && maxSourceWords / audio > MAX_WORDS_PER_AUDIO_SECOND) {
     issues.push({
       code: 'too_many_words',
       count: 1,
       detail:
-        `${words} words in ${formatClock(audio)} of audio is ${(words / audio).toFixed(1)} words per second; ` +
+        `${maxSourceWords} words${paceScope} in ${formatClock(audio)} of audio is ${(maxSourceWords / audio).toFixed(1)} words per second; ` +
         'the text does not fit in the recording, so part of it was not heard there.',
     })
   }
@@ -283,18 +318,18 @@ export function assessTranscriptIntegrity(
     audioProfile &&
     audioProfile.category === 'speech' &&
     typeof soundSeconds === 'number' &&
-    words >= MIN_WORDS_FOR_SOUND_CHECK &&
-    words / Math.max(soundSeconds, 1) > MAX_WORDS_PER_SOUND_SECOND
+    maxSourceWords >= MIN_WORDS_FOR_SOUND_CHECK &&
+    maxSourceWords / Math.max(soundSeconds, 1) > MAX_WORDS_PER_SOUND_SECOND
   ) {
     issues.push({
       code: 'words_beyond_sound',
       count: 1,
       detail:
-        `${words} words, but only ${formatClock(soundSeconds)} of the audio holds sound; ` +
+        `${maxSourceWords} words${paceScope}, but only ${formatClock(soundSeconds)} of the audio holds sound; ` +
         'most of the text was not heard in this recording.',
     })
   }
-  const loop = repeatedShare(lines.filter(line => !line.timingHidden), words)
+  const loop = Math.max(0, ...wordGroups.map(group => repeatedShare(group, group.reduce((n, line) => n + countWords(line.text), 0))))
   if (loop >= REPEATED_TEXT_MAX_SHARE) {
     issues.push({
       code: 'repeated_text',

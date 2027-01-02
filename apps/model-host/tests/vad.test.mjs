@@ -36,7 +36,7 @@ it('runs the installed ffmpeg through authenticated durable HTTP jobs and delete
     const headers = { authorization: 'Bearer test-vad', 'content-type': 'application/json' }
     const caps = await (await fetch(base + '/v1/capabilities', { headers })).json()
     expect(caps.stages).toEqual(['vad'])
-    expect(caps.models).toEqual(['energy-vad-safety-v1'])
+    expect(caps.models).toEqual(['energy-vad-safety-v1', 'energy-vad-stereo-v2'])
     const response = await fetch(base + '/v1/jobs', { method: 'POST', headers, body: JSON.stringify({
       idempotencyKey: 'real-vad-test-silence', audioHash: hash(wav), bytes: wav.length,
       stage: 'vad', model: 'energy-vad-safety-v1', extension: '.wav' }) })
@@ -51,6 +51,23 @@ it('runs the installed ffmpeg through authenticated durable HTTP jobs and delete
     expect(completed.result.durationSeconds).toBe(seconds)
     expect(completed.resultHash).toBe(hash(JSON.stringify(completed.result)))
     expect((await readdir(directory)).filter(name => name.endsWith('.audio'))).toEqual([])
+    const mono = join(directory, 'mono.wav')
+    await writeFile(mono, wav)
+    await expect(runVad(mono, { ffmpegPath, model: 'energy-vad-stereo-v2' })).rejects.toThrow('two-channel audio stream')
+    wav.writeUInt16LE(2, 22)
+    wav.writeUInt32LE(rate * 4, 28)
+    wav.writeUInt16LE(4, 32)
+    for (let offset = 46; offset < wav.length; offset += 4) {
+      wav.writeInt16LE(Math.round(Math.sin(offset / 16) * 12000), offset)
+    }
+    const stereo = await (await fetch(base + '/v1/jobs', { method: 'POST', headers, body: JSON.stringify({
+      idempotencyKey: 'real-vad-two-tracks', audioHash: hash(wav), bytes: wav.length,
+      stage: 'vad', model: 'energy-vad-stereo-v2', extension: '.wav' }) })).json()
+    expect((await fetch(`${base}/v1/jobs/${stereo.id}/audio`, { method: 'PUT', headers, body: wav })).status).toBe(202)
+    await expect.poll(() => jobs.get(stereo.id, headers.authorization).status, { timeout: 10000 }).toBe('completed')
+    const { result } = await (await fetch(`${base}/v1/jobs/${stereo.id}`, { headers })).json()
+    expect(result.tracks.map(track => [track.sourceChannel, track.status, track.durationSeconds]))
+      .toEqual([[0, 'no_speech', 1], [1, 'speech_present', 1]])
     const controller = new AbortController(); controller.abort()
     await expect(runVad('not-read.wav', { ffmpegPath, signal: controller.signal })).rejects.toThrow('cancelled')
   } finally {

@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { registerRAGHandlers } from '../rag-handlers'
 import { ipcMain } from 'electron'
+import { SearchEmbeddingIndexError } from '../../services/search-embedding-policy'
 
 // Mock dependencies
 vi.mock('electron', () => ({
@@ -19,12 +20,22 @@ vi.mock('../../services/rag', () => ({
   }))
 }))
 
-const { indexTranscript } = vi.hoisted(() => ({ indexTranscript: vi.fn(async (..._args: unknown[]) => 3) }))
+const { indexTranscript, search, getConfig, searchTranscriptKeywords } = vi.hoisted(() => ({
+  indexTranscript: vi.fn(async (..._args: unknown[]) => 3),
+  search: vi.fn(async (..._args: unknown[]) => []),
+  getConfig: vi.fn((): { processingTasks: { search: { results: number; reranking: string; retrieval?: string; execution?: 'local' | 'remote' } } } =>
+    ({ processingTasks: { search: { results: 20, reranking: 'off' } } })),
+  searchTranscriptKeywords: vi.fn(),
+}))
+vi.mock('../../services/config', () => ({ getConfig }))
+vi.mock('../../services/rag-search-retrieval', async importOriginal => ({
+  ...await importOriginal<typeof import('../../services/rag-search-retrieval')>(), searchTranscriptKeywords
+}))
 vi.mock('../../services/vector-store', () => ({
   getVectorStore: vi.fn(() => ({
     getDocumentCount: vi.fn(),
     getMeetingCount: vi.fn(),
-    indexTranscript
+    indexTranscript, search
   }))
 }))
 
@@ -35,6 +46,31 @@ vi.mock('../../services/chat-llm', () => ({
 describe('RAG Global Search Handler', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it('uses the saved retrieval limit and disables reranking at the vector search boundary', async () => {
+    registerRAGHandlers()
+    const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === 'rag:search')?.[1]
+    expect(handler).toBeDefined()
+    await handler!({} as never, { query: 'planning' })
+    expect(search).toHaveBeenCalledWith('planning', 20, false)
+    await handler!({} as never, { query: 'planning', limit: 3 })
+    expect(search).toHaveBeenLastCalledWith('planning', 3, false)
+  })
+
+  it('skips vector search for keyword mode and uses keyword hits if hybrid embeddings fail', async () => {
+    registerRAGHandlers()
+    const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === 'rag:search')?.[1]
+    const hit = { keyword: true, score: 1, document: { id: 'result', content: 'planning meeting', embedding: [],
+      metadata: { recordingId: 'recording', chunkIndex: 0 } } }
+    searchTranscriptKeywords.mockReturnValue([hit])
+    getConfig.mockReturnValueOnce({ processingTasks: { search: { retrieval: 'keyword', results: 10, reranking: 'off' } } })
+    expect(await handler!({} as never, { query: 'planning' })).toMatchObject([{ content: 'planning meeting' }])
+    expect(search).not.toHaveBeenCalled()
+    getConfig.mockReturnValueOnce({ processingTasks: { search: { retrieval: 'hybrid', results: 10, reranking: 'off' } } })
+    search.mockRejectedValueOnce(new Error('embedding provider offline'))
+    expect(await handler!({} as never, { query: 'planning' })).toMatchObject([{ content: 'planning meeting' }])
+    expect(search).toHaveBeenCalledWith('planning', 10, false)
   })
 
   it('should register rag:globalSearch handler', () => {
@@ -56,4 +92,16 @@ describe('RAG Global Search Handler', () => {
     expect(registered).toBeUndefined()
     expect(indexTranscript).not.toHaveBeenCalled()
   })
+})
+
+it('surfaces an incompatible semantic index even when hybrid search has keyword hits', async () => {
+  getConfig.mockReturnValueOnce({ processingTasks: { search: { results: 20, reranking: 'off', retrieval: 'hybrid', execution: 'local' } } })
+  searchTranscriptKeywords.mockReturnValueOnce([{
+    keyword: true, score: 1,
+    document: { id: 'fixture', content: 'keyword fixture', embedding: [], metadata: { chunkIndex: 0 } },
+  }])
+  search.mockRejectedValueOnce(new SearchEmbeddingIndexError('The selected embedding space cannot search the existing index.'))
+  registerRAGHandlers()
+  const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === 'rag:search')?.[1]
+  await expect(handler!({} as never, { query: 'fixture' })).rejects.toThrow('cannot search the existing index')
 })

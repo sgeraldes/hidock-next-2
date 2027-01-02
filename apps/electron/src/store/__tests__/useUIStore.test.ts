@@ -173,6 +173,19 @@ describe('useUIStore', () => {
       expect(stored.state.playbackSentimentData).toBeUndefined()
     })
 
+    it('switches between Activity Log and Operations without stacking dialogs', () => {
+      const store = useUIStore.getState()
+      store.setActivityLogExpanded(true)
+      store.openOperationsOverlay()
+      expect(useUIStore.getState()).toMatchObject({ operationsOverlayOpen: true, activityLogExpanded: false })
+
+      store.toggleActivityLog()
+      expect(useUIStore.getState()).toMatchObject({ operationsOverlayOpen: false, activityLogExpanded: true })
+      store.closeOperationsOverlay()
+      expect(useUIStore.getState().activityLogExpanded).toBe(true)
+      store.setActivityLogExpanded(false)
+    })
+
     it('only persists exactly the whitelisted UI preferences', () => {
       // Set various state values
       const store = useUIStore.getState()

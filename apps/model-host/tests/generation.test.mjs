@@ -5,6 +5,7 @@ import {createServer} from 'node:http'
 import {mkdtemp,writeFile,mkdir,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join,dirname} from 'node:path'
+import { benchmarkGenerationProfile } from '../src/generation-catalog.mjs'
 import {validateGenerationRequest,generationJsonFetch,generationReadiness,generationFingerprint,generationPaths,GENERATION_VERSION} from '../src/generation.mjs'
 const request={expectedModelVersion:GENERATION_VERSION,messages:[{role:'user',content:'Resume la reunión'}],maxOutputTokens:64,jsonMode:true}
 test('generation is separately pinned; bounds cannot be changed by request',()=>{
@@ -26,10 +27,47 @@ test('readiness requires CUDA clean teardown and includes runtime DLL changes',a
  try{assert.equal((await generationReadiness(root)).ready,false)
  await mkdir(dirname(p.model),{recursive:true});await mkdir(dirname(p.exe),{recursive:true});await writeFile(p.model,'model');await writeFile(p.exe,'exe');const dll=join(dirname(p.exe),'ggml-cuda.dll');await writeFile(dll,'dll')
  const proof={modelVersion:GENERATION_VERSION,device:'cuda',cleanShutdown:true,fingerprint:await generationFingerprint(root)}
+ const earlierFingerprint = JSON.parse(proof.fingerprint)
+ const generationSource = earlierFingerprint.find(([name]) => name === 'generation.mjs')
+ assert.ok(generationSource)
+ generationSource[1] = 'previous-generation-source'
+ await writeFile(p.proof, JSON.stringify({ ...proof, fingerprint: JSON.stringify(earlierFingerprint) }))
+ assert.equal((await generationReadiness(root)).ready, false)
  await writeFile(p.proof,JSON.stringify(proof));assert.equal((await generationReadiness(root)).ready,true)
  await writeFile(p.proof,JSON.stringify({...proof,device:null}));assert.equal((await generationReadiness(root)).ready,false)
  await writeFile(p.proof,JSON.stringify(proof));await writeFile(dll,'changed-dll');assert.equal((await generationReadiness(root)).ready,false)
  }finally{await rm(root,{recursive:true,force:true})}
+})
+
+test('benchmark profiles have independent proofs and fingerprint all model parts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'generation-benchmark-'))
+  try {
+    const speed = benchmarkGenerationProfile('speed')
+    const precision = benchmarkGenerationProfile('precision')
+    const p = generationPaths(root, 'speed', root)
+    const q = generationPaths(root, 'precision', root)
+    await mkdir(dirname(p.exe), { recursive: true })
+    await mkdir(dirname(p.model), { recursive: true })
+    await mkdir(dirname(q.model), { recursive: true })
+    for (const file of [p.exe, ...p.modelFiles, ...q.modelFiles]) await writeFile(file, 'fixture')
+    const proof = { profile: 'speed', model: speed.model, modelVersion: speed.modelVersion,
+      device: 'cuda', cudaLayers: speed.cudaLayers, cleanShutdown: true,
+      fingerprint: await generationFingerprint(root, 'lf', 'speed', root) }
+    await writeFile(p.proof, JSON.stringify(proof))
+    await writeFile(q.proof, JSON.stringify(proof))
+    assert.equal((await generationReadiness(root, 'speed', root)).ready, true)
+    assert.equal((await generationReadiness(root, 'precision', root)).ready, false)
+    assert.equal((await generationReadiness(root, 'speed')).ready, false)
+    assert.equal((await generationReadiness(root)).ready, false)
+    assert.throws(() => validateGenerationRequest({ ...request, profile: 'precision' }))
+    const pinned = { ...request, profile: 'precision', expectedModelVersion: precision.modelVersion }
+    assert.equal(validateGenerationRequest(pinned).max_tokens, 64)
+    assert.throws(() => validateGenerationRequest({ ...pinned, profile: 'speed' }))
+    await writeFile(p.modelFiles[1], 'changed shard')
+    assert.equal((await generationReadiness(root, 'speed', root)).ready, false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 // A Python subprocess: its start-up alone took 5.6 s on the CI Windows runner

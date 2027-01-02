@@ -5,11 +5,12 @@ import { randomUUID } from 'crypto'
 import { availableParallelism, constants as osConstants, setPriority, freemem, totalmem } from 'os'
 import ffmpegPath from 'ffmpeg-static'
 import { getConfig, getDataPath, updateConfig } from './config'
+import { readProcessingTaskSettings } from '../../../src/shared/processing-task-settings'
 import { queryAll, queryOne, runInTransaction, runNoSave, VOICE_CONFLICT_PREFIX } from './database'
 import { recordDecisionNoSave, snapshotSpeakerNoSave, speakerSubjectKey, wasSpeakerUndoneFor } from './identity-decisions'
 import { canUpgrade, methodConfidence } from './signal-tiers'
 import { diarizeOnModelHost, ModelHostUnavailableError } from './model-host-client'
-import { CANONICAL_VOICE_MODEL, resolveSpeakerEngine } from './speaker-engines'
+import { CANONICAL_VOICE_MODEL, resolveDiarizationEngine, resolveSpeakerEngine } from './speaker-engines'
 import { detectHardware, gpuFingerprint } from './hardware-profile'
 import { audioFingerprint, checkpointStage, stageFingerprint } from './stage-checkpoints'
 import { inLocalComputeSlot, localMemoryReserveBytes } from './local-compute-slot'
@@ -408,14 +409,28 @@ export async function diarize(
 ): Promise<AcousticWorkerResult> {
   const local = deps.local || runWorker
   const remote = deps.remote || diarizeOnModelHost
-  const config = getConfig().transcription
+  const snapshot = getConfig()
+  const config = snapshot.transcription
+  const policy = readProcessingTaskSettings(snapshot.processingTasks, 'speakerDiarization')
+  if (resolveDiarizationEngine(config, policy.execution) === 'off') {
+    throw new SpeakerLinkingUnavailableError('Speaker diarization is turned off.')
+  }
+  const localOnly = policy.execution !== 'remote' && (deps.localOnly || policy.execution === 'local')
   const url = config.modelHostUrl?.trim()
-  const nativeDiarization = !deps.localOnly && config.remoteDiarizationModel === 'nvidia/Nemotron-3-Diarization'
+  const stillRemote = () => {
+    const latest = getConfig()
+    const updated = readProcessingTaskSettings(latest.processingTasks, 'speakerDiarization')
+    return shouldContinue() && resolveDiarizationEngine(latest.transcription, updated.execution) !== 'off' &&
+      updated.execution === policy.execution && updated.whenBusy === policy.whenBusy &&
+      latest.transcription.modelHostUrl?.trim() === url && latest.transcription.modelHostToken === config.modelHostToken
+  }
+  const nativeDiarization = !localOnly && config.remoteDiarizationModel === 'nvidia/Nemotron-3-Diarization'
   const requestedModel = nativeDiarization ? 'nvidia/Nemotron-3-Diarization' : pinnedVoiceModel()
   // Recheck at the fallback boundary, after the remote await: that attempt may
   // have persisted an intent before losing its response. Unknown outcomes still
   // own the remote work, including an intent whose server ID was never received.
   const assertFallbackUnowned = () => {
+    if (!stillRemote()) throw new SpeakerLinkingUnavailableError('Speaker policy changed. Local diarization was not started.')
     if (!deps.recordingId) {
       throw new SpeakerLinkingUnavailableError('A recording identity is required before local fallback. Local diarization was not started.')
     }
@@ -428,14 +443,14 @@ export async function diarize(
     } catch { /* An unreadable checkpoint cannot authorize duplicate local work. */ }
     throw new SpeakerLinkingUnavailableError('Remote work may still be running; reconcile its retained identity before local fallback. Local diarization was not started.')
   }
-  const hostRequired = !deps.localOnly && (
+  const hostRequired = policy.execution === 'remote' || !localOnly && (
     nativeDiarization || (url ? config.modelHostLocalFallback !== true : resolveSpeakerEngine(config) === 'model-host')
   )
   if (!url && hostRequired) {
     throw new SpeakerLinkingUnavailableError('No model host is configured. Local diarization was not started.')
   }
-  if (!url || deps.localOnly) {
-    if (!deps.localOnly && deps.recordingId) assertFallbackUnowned()
+  if (!url || localOnly) {
+    if (!localOnly && deps.recordingId) assertFallbackUnowned()
     return { ...await local(audioPath, shouldContinue, audioDurationSeconds), executionLocation: 'local' }
   }
 
@@ -446,14 +461,16 @@ export async function diarize(
       { url, token: config.modelHostToken || '' },
       {
         timeoutMs: speakerLinkingTimeoutMs(config.speakerLinkingTimeoutSeconds, audioDurationSeconds),
-        shouldContinue,
+        shouldContinue: stillRemote,
         model: requestedModel,
-        recordingId: deps.recordingId
+        recordingId: deps.recordingId,
+        ...(policy.whenBusy ? { waitWhileHostBusy: policy.whenBusy === 'wait' } : {})
       }
     )
     // Only the last one out clears it. Clearing while another recording is
     // still failing would make the next failure repeat a line already said.
     if (remoteAttemptsInFlight === 1) lastModelHostComplaint = ''
+    if (!stillRemote()) throw new SpeakerLinkingUnavailableError('Speaker policy changed. The remote result was not applied.')
     const pinned = requestedModel
     if (result.model !== pinned) {
       if (hostRequired) {
@@ -972,7 +989,11 @@ function removeExistingRecordingEvidence(recordingId: string): void {
 }
 
 function persistMatches(recordingId: string, result: AcousticWorkerResult): VoiceMatch[] {
-  const config = getConfig().transcription
+  const snapshot = getConfig()
+  const config = snapshot.transcription
+  const conservative = readProcessingTaskSettings(snapshot.processingTasks, 'speakerDiarization').matchThreshold === 'conservative'
+  const threshold = conservative ? Math.max(config.speakerLinkingMatchThreshold, ANCHORED_VOICE_MATCH_THRESHOLD)
+    : config.speakerLinkingMatchThreshold
   return runInTransaction(() => {
     removeExistingRecordingEvidence(recordingId)
     const dimension = result.speakers.find((speaker) => speaker.embedding.length > 0)?.embedding.length ?? 0
@@ -997,7 +1018,7 @@ function persistMatches(recordingId: string, result: AcousticWorkerResult): Voic
       const decision = decideVoiceMatch(
         embedding,
         candidates,
-        config.speakerLinkingMatchThreshold,
+        threshold,
         config.speakerLinkingMatchMargin,
         used
       )
@@ -1077,9 +1098,12 @@ export async function runSpeakerLinkingPreflight(
   shouldContinue: () => boolean,
   audioDurationSeconds?: number | null
 ): Promise<SpeakerLinkingResult> {
-  const config = getConfig().transcription
-  const engine = resolveSpeakerEngine(config)
-  if (engine === 'off') {
+  const current = getConfig()
+  const config = current.transcription
+  const policy = readProcessingTaskSettings(current.processingTasks, 'speakerDiarization')
+  const engine = resolveDiarizationEngine(config, policy.execution)
+  const skip = policy.speakerHandling === 'tracks' || policy.speakerHandling === 'remote'
+  if (engine === 'off' || skip) {
     return {
       available: false,
       model: pinnedVoiceModel(),
@@ -1087,20 +1111,40 @@ export async function runSpeakerLinkingPreflight(
       device: null,
       segments: [],
       matches: [],
-      reason: 'voice recognition is turned off in Speakers & voices'
+      reason: skip ? 'Whole-file speaker analysis excluded by track policy'
+        : 'voice recognition is turned off in Speakers & voices'
     }
   }
   // pyannote-local and onnx-local skip the host; model-host (and auto with a host) tries it first.
-  const fingerprint = await audioFingerprint(audioPath, shouldContinue)
+  const expectedSpeakers = engine === 'pyannote-local'
+    ? readProcessingTaskSettings(current.processingTasks, 'speakerDiarization').expectedSpeakers
+    : undefined
+  const local = expectedSpeakers == null ? undefined : (
+    path: string, eligible: () => boolean, duration?: number | null
+  ) => runWorker(path, eligible, duration, [
+    '--min-speakers', String(expectedSpeakers),
+    ...(expectedSpeakers < 5 ? ['--max-speakers', String(expectedSpeakers)] : [])
+  ])
+  const continueDiarization = () => {
+    const latest = getConfig()
+    const updated = readProcessingTaskSettings(latest.processingTasks, 'speakerDiarization')
+    return shouldContinue() && resolveDiarizationEngine(latest.transcription, updated.execution) === engine &&
+      updated.execution === policy.execution && updated.whenBusy === policy.whenBusy &&
+      updated.speakerHandling === policy.speakerHandling
+  }
+  const fingerprint = await audioFingerprint(audioPath, continueDiarization)
   const result = await checkpointStage(recordingId, 'acoustic-diarization', stageFingerprint(
-    fingerprint, engine, pinnedVoiceModel(), config.remoteDiarizationModel || '', config.modelHostUrl || '', config.localComputeAccelerator
+    fingerprint, engine, pinnedVoiceModel(), config.remoteDiarizationModel || '', config.modelHostUrl || '',
+    config.localComputeAccelerator, ...(policy.execution === 'remote' ? ['remote-only'] : []), ...(expectedSpeakers == null ? [] : [expectedSpeakers])
   ), async () => engine === 'onnx-local'
-      ? await runOnnxWorker(audioPath, shouldContinue, audioDurationSeconds)
+      ? await runOnnxWorker(audioPath, continueDiarization, audioDurationSeconds)
       : engine === 'pyannote-local'
-        ? await diarize(audioPath, shouldContinue, audioDurationSeconds, { remote: undefined, localOnly: true })
-        : await diarize(audioPath, shouldContinue, audioDurationSeconds, { recordingId }), shouldContinue)
-  if (!shouldContinue()) throw new Error('speaker-linking cancelled because recording became ineligible')
-  const segmentationOnly = result.model === 'nvidia/Nemotron-3-Diarization'
+        ? await diarize(audioPath, continueDiarization, audioDurationSeconds, { local, localOnly: true })
+        : await diarize(audioPath, continueDiarization, audioDurationSeconds, { recordingId }), continueDiarization)
+  if (!continueDiarization()) throw new Error('speaker-linking cancelled because recording became ineligible')
+  const segmentationOnly = result.model === 'nvidia/Nemotron-3-Diarization' ||
+    policy.voiceMatching === 'anonymous' ||
+    readProcessingTaskSettings(getConfig().processingTasks, 'speakerDiarization').voiceMatching === 'anonymous'
   if (!segmentationOnly) assertInLibraryVoiceSpace(result, libraryVoiceSpace())
   // A diarizer without embeddings cannot replace or delete persistent voice evidence.
   const matches = segmentationOnly ? [] : persistMatches(recordingId, result)

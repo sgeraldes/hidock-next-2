@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest'
 import { CRAMPED_WORDS_PER_SECOND, assessTranscriptIntegrity, formatClock } from '../transcript-integrity'
 import { IMPOSSIBLE_WORDS_PER_SECOND } from '../value-thresholds'
+import { countLineIssues, lineIssues } from '../../../../src/shared/transcript-line-issues'
 
 const seg = (start: number | null, text: string, end?: number) => ({ speaker: 'SPEAKER_00', start, end, text })
 const json = (segments: unknown[]) => JSON.stringify(segments)
@@ -94,6 +95,93 @@ describe('assessTranscriptIntegrity', () => {
   it('treats a missing or unreadable transcript as having nothing to judge', () => {
     expect(assessTranscriptIntegrity(null, 60).status).toBe('ok')
     expect(assessTranscriptIntegrity('{not json', 60).lines).toBe(0)
+  })
+})
+
+describe('assessTranscriptIntegrity across source channels', () => {
+  const ch = (sourceChannel: unknown, start: number | null, text: string, end?: number) => ({
+    speaker: `channel-${String(sourceChannel)}:unresolved`,
+    sourceChannel,
+    start,
+    end,
+    text
+  })
+  const codes = (r: ReturnType<typeof assessTranscriptIntegrity>) => r.issues.map((i) => i.code)
+
+  it('does not penalise simultaneous many-word turns on two verified channels', () => {
+    const distinct = (prefix: string) => words(30).replace(/w/g, prefix)
+    const r = assessTranscriptIntegrity(
+      json([
+        ch(0, 10, distinct('a'), 20),
+        ch(1, 10, distinct('b'), 20),
+        ch(0, 25, distinct('c'), 35),
+        ch(1, 25.2, distinct('d'), 35)
+      ]),
+      60
+    )
+    expect(codes(r)).toEqual([])
+    expect(r.status).toBe('ok')
+  })
+
+  it('catches a same-channel repeated start with another channel interleaved', () => {
+    const r = assessTranscriptIntegrity(json([ch(0, 5, 'a', 6), ch(1, 5.5, 'b', 6), ch(0, 5, 'c', 6)]), 60)
+    expect(r.issues).toContainEqual(expect.objectContaining({ code: 'repeated_start', count: 1 }))
+  })
+
+  it('catches a same-channel backwards start with another channel interleaved', () => {
+    const r = assessTranscriptIntegrity(json([ch(1, 50, 'a', 51), ch(0, 20, 'b', 21), ch(1, 30, 'c', 31)]), 60)
+    expect(r.issues).toContainEqual(expect.objectContaining({ code: 'backwards_start', count: 1 }))
+  })
+
+  it('catches an implausible pace inside a channel turn\'s own interval', () => {
+    const r = assessTranscriptIntegrity(json([ch(0, 10, words(20), 11), ch(1, 10.1, 'ok', 30)]), 60)
+    expect(r.issues).toContainEqual(expect.objectContaining({ code: 'cramped_lines', count: 1 }))
+  })
+
+  it('keeps the conservative rules when the channel is unknown or not a nonnegative integer', () => {
+    for (const bad of [undefined, null, -1, 0.5, 'left', NaN]) {
+      const r = assessTranscriptIntegrity(json([ch(bad, 10, words(12), 20), ch(bad, 10, words(12), 20)]), 60)
+      expect(codes(r)).toContain('repeated_start')
+      expect(codes(r)).toContain('cramped_lines')
+    }
+  })
+
+  it('agrees with the viewer: same stored turns, same per-line findings', () => {
+    const stored = [
+      ch(0, 10, words(30), 20),
+      ch(1, 10, words(30), 19),
+      ch(0, 5, 'late', 6),
+      ch(1, 40, 'x', 41),
+      ch(1, 40, 'y', 41)
+    ]
+    const main = assessTranscriptIntegrity(json(stored), 60)
+    // The viewer rebuilds each turn in milliseconds before asking.
+    const viewer = countLineIssues(
+      lineIssues(
+        stored.map((s) => ({
+          start: Math.round(s.start! * 1000) / 1000,
+          end: Math.round((s.end ?? 0) * 1000) / 1000,
+          text: s.text,
+          sourceChannel: s.sourceChannel as number
+        }))
+      )
+    )
+    const count = (code: string) => main.issues.find((i) => i.code === code)?.count ?? 0
+    expect(count('repeated_start')).toBe(viewer.repeated_start)
+    expect(count('backwards_start')).toBe(viewer.backwards_start)
+    expect(count('cramped_lines')).toBe(viewer.cramped_lines)
+    // Channel 0 runs 10 s then 5 s: one of the two is out of order. A rejected
+    // time never bounds another line's pace, so nothing is cramped.
+    expect(viewer).toEqual({
+      repeated_start: 1, backwards_start: 1, mistimed_run: 0, duplicate_line: 0, cramped_lines: 0, untimed_lines: 0
+    })
+  })
+
+  it('does not alter the stored turns it reads', () => {
+    const stored = json([ch(0, 10, words(30), 20), ch(1, 10, words(30), 19)])
+    const before = stored
+    assessTranscriptIntegrity(stored, 60)
+    expect(stored).toBe(before)
   })
 })
 
