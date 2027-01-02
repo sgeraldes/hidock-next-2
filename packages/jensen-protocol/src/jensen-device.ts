@@ -2516,8 +2516,18 @@ export class JensenDevice {
 
     // BLUETOOTH_STATUS (4099)
     this.handlers.set(CMD.BLUETOOTH_STATUS, (msg) => {
-      if (!msg || msg.body.length === 0) return null
-      return { connected: msg.body[0] === 1, raw: msg.body }
+      if (!msg) return null
+      const { body } = msg
+      const state = body[0]
+      // The HiNotes P1 client treats an empty payload or states 1–3 as
+      // disconnected, scanning or connecting. A connected reply includes a name and MAC.
+      if (body.length === 0 || state === 1 || state === 2 || state === 3) {
+        return { connected: false, raw: body }
+      }
+      if (body.length < 3) return null
+      const nameLength = (body[1] << 8) | body[2]
+      if (body.length < 3 + nameLength + 6) return null
+      return { connected: true, raw: body }
     })
 
     // BT_DEV_LIST / BT_GET_PAIRED_DEV_LIST — return raw
@@ -3823,11 +3833,19 @@ export class JensenDevice {
     }
   }
 
-  async connectBluetoothDevice(timeout = 10): Promise<{ result: string } | null> {
-    if (!this.isP1Device()) return null
+  /**
+   * Connect to earphones by MAC address (`AA:BB:CC:DD:EE:FF` or dash-separated).
+   * Run a Bluetooth scan first; the reply only acknowledges the request, so poll
+   * getBluetoothStatus() for the actual connection state.
+   */
+  async connectBluetoothDevice(mac: string, timeout = 10): Promise<{ result: string } | null> {
+    if (!this.isP1Device() || typeof mac !== 'string' || !/^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i.test(mac)) {
+      return null
+    }
+    const address = mac.split(/[:-]/).map(octet => parseInt(octet, 16))
     try {
       return await this.sendCommand<{ result: string } | null>(
-        new JensenMessage(CMD.BLUETOOTH_CMD).body([1]), timeout, 'connectBluetoothDevice')
+        new JensenMessage(CMD.BLUETOOTH_CMD).body([0, ...address]), timeout, 'connectBluetoothDevice')
     } catch {
       return null
     }
@@ -3837,7 +3855,7 @@ export class JensenDevice {
     if (!this.isP1Device()) return null
     try {
       return await this.sendCommand<{ result: string } | null>(
-        new JensenMessage(CMD.BLUETOOTH_CMD).body([0]), timeout, 'disconnectBluetoothDevice')
+        new JensenMessage(CMD.BLUETOOTH_CMD).body([1]), timeout, 'disconnectBluetoothDevice')
     } catch {
       return null
     }
