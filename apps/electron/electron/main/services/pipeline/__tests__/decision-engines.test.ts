@@ -168,7 +168,7 @@ describe('decision adapters', () => {
       res.setHeader('Content-Type', 'application/json')
       if (req.url === '/health') {
         if (state === 'no answer') res.statusCode = 503
-        res.end(JSON.stringify({ state, capabilities }))
+        res.end(JSON.stringify({ version: '0.6.0', state, capabilities }))
         return
       }
       const chunks: Buffer[] = []
@@ -215,7 +215,7 @@ describe('decision adapters', () => {
     const requests: unknown[] = []
     const server = createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json')
-      if (req.url === '/health') { res.end(JSON.stringify({ state: 'ready', capabilities: ['decide'] })); return }
+      if (req.url === '/health') { res.end(JSON.stringify({ version: '0.6.0', state: 'ready', capabilities: ['decide'] })); return }
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(Buffer.from(chunk))
       const body = JSON.parse(Buffer.concat(chunks).toString())

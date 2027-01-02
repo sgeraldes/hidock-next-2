@@ -204,16 +204,18 @@ it('recording detail decodes headerless stereo, shows lanes and failure, and mut
       window.cacheEntry = null; window.retries = 0;
       window.electronAPI = { storage: { readRecording: async () => ({success: true, data: window.mediaBase64}) },
         waveform: { getCache: async () => window.cacheEntry, setCache: async (_id, peaks, duration, _size, channels) => { window.cacheEntry = {peaks, duration, channels}; return true } },
-        recordings: { updateDuration: async () => ({success: true}), getCandidates: async () => ({success: true, data: [
+        recordings: { getTranscriptionAttempts: async () => [],
+          updateDuration: async () => ({success: true}), getCandidates: async () => ({success: true, data: [
           {meetingId:'weak',subject:'Colegio',confidenceScore:0.05}, {meetingId:'credible',subject:'Retro Belcorp',confidenceScore:${best.confidenceScore},isBestMatch:${best.isBestMatch}}
         ]}) }, projects: { getForKnowledge: async () => ({success:true,data:[]}) } };
       const recording = { id: 'detail', filename:'Recording 2026-10-05 01-30 12345678-1234-1234-1234-123456789abc.webm', localPath:'/Recording 2026-10-05 01-30 12345678-1234-1234-1234-123456789abc.webm', location:'local-only',
         size:1024, duration:0, dateRecorded:new Date(), transcriptionStatus:'error', transcriptionError:'Provider timed out', syncStatus:'synced' };
       window.detailTranscript = undefined;
+      import { MemoryRouter } from 'react-router-dom';
       function Detail() { useAudioPlayback(); return <SourceReader recording={recording} transcript={window.detailTranscript} onPlay={() => window.__audioControls.play('detail',recording.localPath)}
         onStop={() => window.__audioControls.stop()} onTranscribe={() => window.retries++}/> }
-      window.renderDetail = () => window.root.render(<Detail/>);
-      window.mountDetail = () => { window.root = createRoot(document.body); window.root.render(<Detail/>); };
+      window.renderDetail = () => window.root.render(<MemoryRouter><Detail/></MemoryRouter>);
+      window.mountDetail = () => { window.root = createRoot(document.body); window.root.render(<MemoryRouter><Detail/></MemoryRouter>); };
     `, resolveDir: resolve('.'), loader: 'tsx' }, bundle: true, write: false, format: 'iife', jsx: 'automatic',
       alias: { '@': resolve('src') }, define: { 'process.env.NODE_ENV': '"production"', 'import.meta': '{"env":{"DEV":false,"PROD":true}}' } })
     expect(bundled.warnings).toEqual([])
@@ -241,7 +243,7 @@ it('recording detail decodes headerless stereo, shows lanes and failure, and mut
       for(let i=0;i<100 && !document.querySelector('[data-testid="stereo-lanes"]');i++) await new Promise(resolve=>setTimeout(resolve,20));
       const lanes=[...document.querySelectorAll('[data-channel]')].map(lane=>({channel:lane.getAttribute('data-channel'), label:lane.textContent, canvas:!!lane.querySelector('canvas')}));
       const text=document.body.textContent;
-      const before={lanes, sentimentPanel:!!document.querySelector('[data-testid="sentiment-panel"]'), muteIcon:!!document.querySelector('[aria-label="Mute Mic"] svg'), stereo:text.includes('Stereo · Mic left · System right'), failure:text.includes('Failed: Provider timed out'),
+      const before={lanes, sentimentPanel:!!document.querySelector('[data-testid="sentiment-panel"]'), muteIcon:!!document.querySelector('[aria-label="Mute Mic"] svg'), stereo:text.includes('Stereo · Mic left · System right'), failure:text.includes('Transcription needs attention') && text.includes('Resolve transcription'),
         retry:[...document.querySelectorAll('button')].some(b=>b.textContent==='Retry'), idleStop:[...document.querySelectorAll('button')].some(b=>b.textContent==='Stop'),
         weakCandidate:text.includes('Colegio'), credibleCandidate:text.includes('Retro Belcorp'), duration:window.uiStore.getState().waveformDuration,
         peaks:window.cacheEntry.channels.map(peaks=>Math.max(...peaks))};
@@ -284,6 +286,10 @@ it('recording detail decodes headerless stereo, shows lanes and failure, and mut
       if(!player) throw new Error('No expanded player; test ids present: '+[...document.querySelectorAll('[data-testid]')].map(e=>e.getAttribute('data-testid')).join(','));
       const transportVisible=player.getBoundingClientRect().bottom <= player.parentElement.parentElement.getBoundingClientRect().bottom + 1;
       [...document.querySelectorAll('button')].find(button=>button.textContent==='Retry').click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const dialog=document.querySelector('[role="dialog"]');
+      if (!dialog?.textContent.includes('Resolve transcription') || !dialog.textContent.includes('Provider timed out'))
+        throw new Error('Retry must open recovery with the original error');
       Object.defineProperty(HTMLMediaElement.prototype,'currentTime',nativeTime);
       return {before, assignedTimes, seekErrors, resumed, manualSuggestions, heldSuggestions, during, mutedBeforePlay, pausedStop, renders, decodedDuration:decoded.duration, transportVisible, retries:window.retries};
     })()`
@@ -327,7 +333,7 @@ it('recording detail decodes headerless stereo, shows lanes and failure, and mut
     // round the final PCM sample. Bound decoded duration drift to one frame.
     expect(Math.abs(result.before.duration - result.decodedDuration)).toBeLessThanOrEqual(960 / 48000)
     expect(result.transportVisible).toBe(true)
-    expect(result.retries).toBe(1)
+    expect(result.retries).toBe(0) // Recovery requires a fresh route check before submission.
     expect(result.before.peaks[1]).toBeGreaterThan(result.before.peaks[0] * 2)
     const duringNativeDuration = Number(result.during.nativeDuration)
     expect(result.during.duration).toBe(Number.isFinite(duringNativeDuration) && duringNativeDuration > 0 ? duringNativeDuration : result.before.duration)

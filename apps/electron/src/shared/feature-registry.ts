@@ -104,6 +104,11 @@ export const FEATURES: Record<FeatureId, FeatureDefinition> = {
       // channel at CHANNEL granularity (spec §A.1) so they fail closed when
       // transcription is off — Review-2 [HIGH]: these previously slipped through
       // unclassified and stayed callable with transcription disabled.
+      'recordings:checkRecordingRouting',
+      'recordings:getRoutingPolicy',
+      'recordings:retryRecordingWithRouting',
+      'recordings:saveRoutingPolicy',
+      'recordings:simulateRouting',
       'recordings:reDiarize',
       'recordings:transcribe',
       'recordings:addToQueue',

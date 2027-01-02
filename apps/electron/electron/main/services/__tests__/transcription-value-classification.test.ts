@@ -123,6 +123,7 @@ function makeFakeChildProcess(stdout: string, code: number = 0) {
 }
 
 vi.mock('../database', () => ({
+  updateRecordingDuration: vi.fn(),
   addToQueue: vi.fn(),
   getOwnedPipelineRecordings: vi.fn(() => []),
   // transcription.ts also reads the owned-run map (restart gating); an empty Map is "nothing owned".

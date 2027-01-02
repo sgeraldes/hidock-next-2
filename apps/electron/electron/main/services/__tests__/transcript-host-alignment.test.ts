@@ -116,7 +116,7 @@ describe('fixTimesOnModelHost', () => {
     const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
     const fetchFn = (async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname
-      if (path === '/health') return json({ protocolVersion: 1, state: 'busy', capabilities: ['vad'], alignmentModels: [ALIGN_MODEL] })
+      if (path === '/health') return json({ version: '0.6.1', protocolVersion: 1, state: 'busy', capabilities: ['vad'], alignmentModels: [ALIGN_MODEL] })
       if (path === '/v1/capabilities') return json({ protocolVersion: 1, stages: ['alignment'], models: [ALIGN_MODEL] })
       if (path === '/v1/jobs') return json({ id, status: 'awaiting-upload', audioHash })
       if (path === `/v1/jobs/${id}/audio` && init?.method === 'PUT') {

@@ -66,7 +66,7 @@ describe('alignWordsOnModelHost', () => {
     const fetchFn = (async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname
       seen.push(`${init?.method ?? 'GET'} ${path}`)
-      if (path === '/health') return json(options.health ?? { protocolVersion: 1, state: 'ready', capabilities: ['vad'], alignmentModels: [ALIGN_MODEL] })
+      if (path === '/health') return json(options.health ?? { version: '0.6.0', protocolVersion: 1, state: 'ready', capabilities: ['vad'], alignmentModels: [ALIGN_MODEL] })
       if (path === '/v1/capabilities') return json({ protocolVersion: 1, stages: ['alignment'], models: [ALIGN_MODEL] })
       if (path === '/v1/jobs') {
         const body = JSON.parse(String(init?.body))
@@ -105,7 +105,7 @@ describe('alignWordsOnModelHost', () => {
   })
 
   it('says the host cannot align when Parakeet is not ready there, before any upload', async () => {
-    const { fetchFn, seen } = host({ health: { protocolVersion: 1, state: 'ready', capabilities: ['vad'], alignmentModels: [] } })
+    const { fetchFn, seen } = host({ health: { version: '0.6.0', protocolVersion: 1, state: 'ready', capabilities: ['vad'], alignmentModels: [] } })
     await expect(alignWordsOnModelHost(clip, settings, { timeoutMs: 5000, recordingId: 'rec-1', store: memory() }, fetchFn))
       .rejects.toThrow(/cannot place words/)
     expect(seen.some((s) => s.startsWith('PUT'))).toBe(false)
