@@ -14,13 +14,15 @@ const benchmarkByProfile = {
   speed: {
     version: 'f0341d188c5a9b7b1189705216afc071a94646c7:UD-IQ2_XS:llama-b4db4ebf8',
     description: 'Fast generation · 125 tokens/s · 139 ms to first text · 12,276 MiB additional VRAM',
-    code: '25/30 Python execution predictions',
+    generation: 'Code generation · 12/30 problems solved · 33/81 public examples passed',
+    prediction: '25/30 Python execution predictions',
     tools: '23/24 correct simulated calls · 10/16 correct abstentions',
   },
   precision: {
     version: '765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64:INT4-Q4_K:llama-b4db4ebf8',
     description: 'Higher code accuracy in the paired test · 47 tokens/s · 98 ms to first text · 14,882 MiB additional VRAM',
-    code: '30/30 Python execution predictions',
+    generation: 'Code generation · 19/30 problems solved · 53/81 public examples passed',
+    prediction: '30/30 Python execution predictions',
     tools: '22/24 correct simulated calls · 10/16 correct abstentions',
   },
 } as const
@@ -144,7 +146,9 @@ export function GenerationProfilesSettings({ task, onProfilesChange }: {
               {measured && <div className="space-y-1 text-xs text-muted-foreground">
                 <p>GAMESTATION · RTX 4090 · measured on this model version</p>
                 <p>{measured.description}</p>
-                <p>{measured.code} · {measured.tools}</p>
+                <p>{measured.generation}</p>
+                <p>{measured.prediction}</p>
+                <p>{measured.tools}</p>
               </div>}
               {!blocked && ((selected && !stale) || (!selected && preferred?.binding)) && <div>
                 <Button type="button" variant="outline" disabled={busy} onClick={() => void test(task)}>
