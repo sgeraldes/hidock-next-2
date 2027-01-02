@@ -14,9 +14,9 @@ vi.mock('../transcription-routing-policy', () => ({ getRoutingPolicy: () => ({})
   routingLanguage: () => 'es', evaluateRuntimeRouting: fixture.evaluate }))
 vi.mock('../remote-nemotron-live-transcription', () => ({
   RemoteNemotronLiveTranscription: class {
-    prepare() {}
-    stop() {}
-    pause() {}
+    prepare = vi.fn()
+    stop = vi.fn()
+    pause = vi.fn()
     start = fixture.start
   }
 }))
