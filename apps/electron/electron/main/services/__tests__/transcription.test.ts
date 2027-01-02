@@ -1338,9 +1338,25 @@ describe('Transcription Service', () => {
   })
 
   describe('local ASR provider', () => {
-    it('should process local ASR transcripts without requiring a Gemini API key', { timeout: 20000 }, async () => {
+    it.each([
+      { voiceEnabled: false, scenario: 'voice linking disabled' },
+      { voiceEnabled: true, scenario: 'Windows Python launcher cannot find Python 3.11' }
+    ])('completes local ASR without a Gemini API key with $scenario', { timeout: 20000 }, async ({ voiceEnabled }) => {
+      const workerPath = joinPath(process.cwd(), 'resources', 'speaker-linking', 'worker.py')
+      const launcherError = 'No suitable Python runtime found\r\n' +
+        'Pass --list (-0) to see all detected environments on your machine\r\n' +
+        'or set environment variable PYLAUNCHER_ALLOW_INSTALL to use winget\r\n' +
+        'or open the Microsoft Store to the requested version.'
+      const voiceConfig = {
+        speakerLinkingEnabled: voiceEnabled,
+        speakerLinkingPythonPath: 'py',
+        speakerLinkingWorkerPath: workerPath,
+        speakerLinkingMinSpeechSeconds: 4,
+        speakerLinkingTimeoutSeconds: 600
+      }
       mockConfig = {
         transcription: {
+          ...voiceConfig,
           provider: 'local-asr',
           geminiApiKey: '',
           geminiModel: 'gemini-2.0-flash',
@@ -1370,7 +1386,13 @@ describe('Transcription Service', () => {
         file_path: 'G:\\Recordings\\local.wav',
         status: 'complete'
       })
-      mockExecFile.mockImplementation((_cmd: string, _args: string[]) => {
+      const { spawn } = await vi.importActual<typeof import('child_process')>('child_process')
+      mockExecFile.mockImplementation((_command: string, args: string[]) => {
+        if (args.includes(workerPath)) {
+          return spawn(process.execPath, [
+            '-e', 'process.stderr.write(process.argv[1]); process.exitCode = 103', launcherError
+          ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+        }
         return makeFakeChildProcess(JSON.stringify({
           text: 'Speaker 1: Hola equipo. Revisamos el plan.',
           language: 'es',
@@ -1394,7 +1416,16 @@ describe('Transcription Service', () => {
             transcription_model: 'CohereLabs/cohere-transcribe-03-2026'
           }))
           expect(mockUpdateRecordingStatus).toHaveBeenCalledWith('rec-local', 'complete')
+          expect(mockUpdateQueueItem).toHaveBeenCalledWith('queue-local', 'completed')
         }, { timeout: 15000, interval: 25 })
+        if (voiceEnabled) {
+          const database = await import('../database')
+          expect(database.completeProcessingRun).toHaveBeenCalledWith('run-diarization', expect.objectContaining({
+            status: 'degraded',
+            qualityStatus: 'unavailable',
+            quality: { reason: launcherError, fallback: 'provider-managed diarization' }
+          }))
+        }
       } finally {
         stopTranscriptionProcessor()
       }
