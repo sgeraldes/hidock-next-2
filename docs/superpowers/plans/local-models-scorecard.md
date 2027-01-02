@@ -11,12 +11,12 @@ RTX 4090 de GAMESTATION. Puntajes locales de las variantes y revisiones medidas.
 | qwen38-q4kxl | Visión para OCR y gráficos | 27/30 | 10/30 | 20/24 | 11/16 | 15/20 | 13/20 | 46.83 / 47.97 | 41.98 |
 | inkling2-iq4nl | OCR interactivo | 24/30 | 12/30 | 21/24 | 8/16 | 10/20 | 13/20 | 52.28 / 43.52 | 107.76 |
 | nanbeige-q4km | Texto ligero | 21/30 | 11/30 | 22/24 | 2/16 | — | — | 50.74 / 51.25 | 154.24 |
-| nemotron-bolt-q4km | Llamadas simuladas a herramientas con menor memoria | 13/30 | — | 22/24 | 13/16 | — | — | 59.49 / 51.21 | 170.38 |
-| qwen4-iq2xs | Generación rápida y análisis de gráficos | 25/30 | — | 23/24 | 10/16 | 16/20 | 12/20 | 60.47 / 53.85 | 138.22 |
+| nemotron-bolt-q4km | Llamadas simuladas a herramientas con menor memoria | 13/30 | 8/30 | 22/24 | 13/16 | — | — | 59.49 / 51.21 | 170.38 |
+| qwen4-iq2xs | Generación rápida y análisis de gráficos | 25/30 | 12/30 | 23/24 | 10/16 | 16/20 | 12/20 | 60.47 / 53.85 | 138.22 |
 
 FLORES: 10 casos por dirección. chrF++ incluye cada intento, con hipótesis vacía para respuestas truncadas o fallidas. Decode: 128 tokens, tres repeticiones. Qwen3.6 utiliza el rerun con 32/41 capas GPU. Las tareas de código y BFCL son offline y las llamadas son simuladas. Confirmar el alcance y los errores por fila en los artefactos.
 
-Generación de código: un intento por problema y 81 ejemplos públicos. Glimmer INT4 completó la primera tanda con 19/30 problemas, 53/81 ejemplos y p95 de 41,75 s sobre los 19 aciertos. Glimmer Q4_K_M logró 21/30, 58/81 ejemplos y p95 de 81,14 s. En los 18 problemas que ambos resolvieron, Q4_K_M tardó 2,17× en la mediana pareada. Qwen3.6 y Gemma 4 obtuvieron 0/30 cada uno, con 30 truncamientos por variante bajo la configuración de referencia. Qwen3.8 completó 10/30 y 27/81 ejemplos, con diez vencimientos y diez truncamientos. Su p95 entre aciertos fue 78,42 s. Inkling 2 Mini completó 12/30 y 32/81 ejemplos, con 18 truncamientos y p95 de 14,41 s entre aciertos. Nanbeige 3B completó 11/30 y 29/81 ejemplos, con 19 truncamientos y p95 de 12,22 s entre aciertos. Dos variantes siguen pendientes en la misma corrida.
+Generación de código: un intento por problema y 81 ejemplos públicos. Glimmer INT4 completó la primera tanda con 19/30 problemas, 53/81 ejemplos y p95 de 41,75 s sobre los 19 aciertos. Glimmer Q4_K_M logró 21/30, 58/81 ejemplos y p95 de 81,14 s. En los 18 problemas que ambos resolvieron, Q4_K_M tardó 2,17× en la mediana pareada. Qwen3.6 y Gemma 4 obtuvieron 0/30 cada uno, con 30 truncamientos por variante bajo la configuración de referencia. Qwen3.8 completó 10/30 y 27/81 ejemplos, con diez vencimientos y diez truncamientos. Su p95 entre aciertos fue 78,42 s. Inkling 2 Mini completó 12/30 y 32/81 ejemplos, con 18 truncamientos y p95 de 14,41 s entre aciertos. Nanbeige 3B completó 11/30 y 29/81 ejemplos, con 19 truncamientos y p95 de 12,22 s entre aciertos. Nemotron Bolt completó 8/30 y 20/81 ejemplos, con 22 truncamientos y p95 de 10,02 s entre aciertos. En los siete aciertos comunes con Glimmer INT4 su tiempo mediano por caso fue 1,47×. Qwen4 IQ2_XS completó 12/30 y 33/81 ejemplos, con 16 truncamientos, dos respuestas incorrectas y p95 de 29,42 s entre aciertos. En los diez aciertos comunes con Glimmer INT4, su razón de latencia mediana fue 0,80. Las nueve variantes completaron los 30 casos.
 
 ## Calidad de generación de Python por dificultad
 
@@ -29,6 +29,8 @@ Generación de código: un intento por problema y 81 ejemplos públicos. Glimmer
 | qwen38-q4kxl | 10/10 | 0/10 | 0/10 | 10 | 10 | 78.42 |
 | inkling2-iq4nl | 9/10 | 3/10 | 0/10 | 18 | 0 | 14.41 |
 | nanbeige-q4km | 9/10 | 2/10 | 0/10 | 19 | 0 | 12.22 |
+| nemotron-bolt-q4km | 8/10 | 0/10 | 0/10 | 22 | 0 | 10.02 |
+| qwen4-iq2xs | 8/10 | 4/10 | 0/10 | 16 | 0 | 29.42 |
 
 La latencia se calcula sobre los problemas aprobados. Los errores de
 captura incluyen solicitudes que agotaron la espera. La calificación usa
@@ -124,6 +126,16 @@ Las cifras usan ventanas de telemetría completas. La RAM total incluye procesos
 | nemotron-bolt-q4km | 3.415 s | 7.045 / 9.108 s | 6.824 / 7.232 MiB | 43/43 |
 
 Un caso de recuperación por longitud. Los cinco modelos acertaron la clave y el control ASR validó tres frases. Las duraciones de concurrencia difieren. Para producción, considerar la duración y el puntaje de calidad de la tarea objetivo. Los perfiles 8/12/16 GiB son proyecciones para otros equipos.
+
+### Configuración según la tarea
+
+| Variante y modo | Uso candidato | Evidencia del diagnóstico |
+|---|---|---|
+| Qwen3.6 Q4_K_M, sin razonamiento, 768 tokens | Traducción rápida | 60/60 entregadas. FLORES ES→EN / EN→ES 58,12 / 51,87 chrF++. |
+| Qwen3.6 Q4_K_M, con razonamiento, 1.536 tokens | Visión | 13/13 aciertos en el subconjunto de diagnóstico. Con razonamiento desactivado y 768 tokens, 4/13. |
+| Nemotron Bolt Q4_K_M, 8 GiB simulados | Herramientas con poca VRAM | 4/4 en el subconjunto de perfil, 3.574 MiB de pico incremental. BFCL completo en la tabla principal. |
+| Nanbeige 3B Q4_K_M, 8 GiB simulados | Texto ligero | 12/12 intentos completados, 4.074 MiB de pico incremental. |
+| Gemma 4 Q4_K_M, 12 GiB simulados | SQL y herramientas | 4/4 por tarea en el subconjunto de perfil, 8.162 MiB de pico incremental. |
 
 ### Síntesis de voz
 

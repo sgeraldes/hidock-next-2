@@ -258,6 +258,29 @@ Glimmer INT4 resolvió esos mismos once problemas y ocho más. La razón
 mediana Nanbeige/Glimmer fue 1,01 en los aciertos comunes. Nanbeige
 conserva la candidatura para texto ligero por su uso de memoria.
 
+Nemotron Bolt E4B Q4_K_M obtuvo **8/30 problemas** y 20/81 ejemplos.
+Los ocho aciertos fueron fáciles y los otros 22 agotaron los tokens.
+El p95 entre aciertos fue 10,02 s. En los siete problemas que ambos
+resolvieron, la mediana de la razón Bolt/Glimmer INT4 fue 1,47.
+Glimmer agregó doce aciertos exclusivos y Bolt uno. Bolt conserva su
+candidatura para llamadas simuladas con memoria limitada, donde obtuvo
+35/40 en BFCL. La generación de código queda con Glimmer como referencia
+a este corte.
+
+Qwen4 IQ2_XS obtuvo **12/30 problemas** y 33/81 ejemplos. Resolvió
+8/10 fáciles, 4/10 intermedios y 0/10 difíciles, con 16 truncamientos
+y dos soluciones que fallaron ejemplos. El p95 entre aciertos fue
+29,42 s. En los diez problemas que ambos resolvieron, la razón mediana
+Qwen4/Glimmer INT4 fue 0,80. Glimmer agregó nueve aciertos exclusivos
+y Qwen4 dos. El perfil Speed conserva la ventaja en esos diez casos y
+su evidencia en herramientas y visión. Para generar código con más
+probabilidad de superar los ejemplos, Glimmer INT4 conserva el mejor
+balance medido. Glimmer Q4_K_M suma dos aciertos con mayor latencia.
+
+La tanda de referencia terminó con 270 intentos calificados de nueve
+variantes. Los diagnósticos con otros presupuestos mantienen
+sus resultados separados.
+
 ## Estado de las decisiones
 
 El [plan de referencia](local-agent-models-benchmark.md) distingue microbenchmark, latencia HTTP, generación de código, herramientas, visión y pruebas por perfil. La cobertura medida al corte es la siguiente.
@@ -272,19 +295,42 @@ El [plan de referencia](local-agent-models-benchmark.md) distingue microbenchmar
 
 | Decisión | Evidencia disponible | Evidencia que falta |
 |---|---|---|
-| Traducción según calidad o latencia | Glimmer INT4 lidera el chrF++ de FLORES en ambos sentidos entre las variantes completas de la tabla. Nemotron Bolt entrega 60/60 y reduce el p95 en los cuatro grupos frente a Glimmer. | Qwen4 ofrece una tercera opción para los casos HiDock. Quedan la repetición diagnóstica de Qwen3.6 y las pruebas de memoria y ASR. |
-| Elegir visión interactiva | Qwen4 lidera ChartQA con 16/20, 14 dentro de 5 s. Inkling empata el mejor OCRBench v2 con 13/20 y lidera los aciertos en 5 s con 10. Ninguno de los siete modelos evaluados acertó la extracción de campos (0/5 por modelo). | Contexto largo y coexistencia antes de recomendar configuraciones por equipo. |
-| Elegir modelos de bajo consumo | Nanbeige 3B obtuvo 22/24 llamadas correctas dentro de 3 s en BFCL. Nemotron Bolt logró el mayor total en esa suite, 35/40, incluyendo 13/16 abstenciones. En texto a 8K sus picos observados superaron la línea base en 4.127 y 3.582 MiB, respectivamente. | Presupuesto simulado de 8 GiB y coexistencia con ASR. |
-| Elegir modelos para programación y herramientas | Glimmer INT4 acertó 30/30 predicciones de ejecución, 22 dentro de 5 s. Qwen4 acertó 23/24 llamadas requeridas en BFCL y Bolt lideró cuando la prueba exigía decidir si usar una herramienta. | Generación y ejecución de programas inéditos en LiveCodeBench. |
+| Traducción según calidad o latencia | Glimmer INT4 lidera el chrF++ de FLORES en ambos sentidos entre las variantes completas de la tabla. Nemotron Bolt entrega 60/60 y reduce el p95 en los cuatro grupos frente a Glimmer. | Quedan el diagnóstico de Qwen3.6 y la calificación bajo presupuestos de memoria simulados. |
+| Elegir visión interactiva | Qwen4 lidera ChartQA con 16/20, 14 dentro de 5 s. Inkling empata el mejor OCRBench v2 con 13/20 y lidera los aciertos en 5 s con 10. Ninguno de los siete modelos evaluados acertó la extracción de campos (0/5 por modelo). | Se comprobó la coexistencia a 8K y 32K en la 4090. Queda verificar cómo cambia el rendimiento con presupuestos simulados. |
+| Elegir modelos de bajo consumo | Nanbeige 3B obtuvo 22/24 llamadas correctas dentro de 3 s en BFCL. Nemotron Bolt logró el mayor total en esa suite, 35/40, incluyendo 13/16 abstenciones. En texto a 8K sus picos observados superaron la línea base en 4.127 y 3.582 MiB, respectivamente. | Se comprobó la coexistencia de Bolt con ASR a 8K y 32K. Queda el presupuesto simulado de 8 GiB. |
+| Elegir modelos para programación y herramientas | Glimmer INT4 acertó 30/30 predicciones de ejecución, 22 dentro de 5 s. Qwen4 acertó 23/24 llamadas requeridas en BFCL y Bolt lideró cuando la prueba exigía decidir si usar una herramienta. | Nueve variantes tienen puntaje sobre 81 ejemplos públicos. El diagnóstico de truncamientos se registra aparte. |
 | Resolver las limitaciones de Qwen3.6 | Rerun de velocidad válido a 32/41 capas. Baseline registra truncamientos en visión, traducción y SQL. | Diagnóstico pareado de razonamiento y presupuesto para visión y traducción. |
-| Determinar el perfil por hardware | Mediciones físicas en la RTX 4090. | Ensayos con presupuestos simulados de 8/12/16 GiB y mediciones 8K/32K con ASR. |
+| Determinar el perfil por hardware | Mediciones físicas en la RTX 4090. | Ensayos con presupuestos simulados de 8/12/16 GiB. Los cinco finalistas ya tienen mediciones 8K/32K con ASR en la 4090. |
 | Identificar la especialización pequeña | Weightless coincide con la intervención en memoria; ECS y otros trabajos documentan mecanismos afines. | Identificación exacta del artículo visto y verificación nativa por motor. [Fuentes](local-models-intelligence-index-and-adapters.md#pista-aclarada-archivo-de-especialización-pequeño-y-actuación-interna). |
 
 HiDock Model Host posterior: HTTP 200 · ready · 0 trabajos.
 
+### Prueba de presupuestos de memoria a 8K
+
+Se ejecutaron los mismos 12 casos por perfil en la RTX 4090. La simulación
+reserva 2 GiB del presupuesto nominal y mide el incremento de VRAM
+respecto de la línea base. Los tiempos corresponden a la 4090 y al
+procesador de GAMESTATION.
+
+| Variante | Presupuesto simulado | Capas CUDA | Pico adicional VRAM | Pico RAM del host | SQL | Herramientas | Media chrF++ de 4 traducciones |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Nanbeige 3B Q4_K_M | 8 GiB | 45/45 | 4.074 MiB | 25.652 MiB | 4/4 | 4/4 | 81,26 |
+| Nemotron Bolt E4B Q4_K_M | 8 GiB | 43/43 | 3.574 MiB | 26.472 MiB | 4/4 | 4/4 | 89,84 |
+| Gemma 4 12B Q4_K_M | 12 GiB | 49/49 | 8.162 MiB | 41.149 MiB | 4/4 | 4/4 | 75,00 |
+
+Una traducción truncada de Gemma se puntúa con cero. Los cuatro casos por
+tarea verifican la colocación y permiten comparar este subconjunto.
+Gemma a 8 GiB, Glimmer a 12/16 GiB e Inkling a 12/16 GiB excedieron su
+presupuesto al cargar con ajuste automático. En Glimmer a 16 GiB, el
+motor cargó 53/53 capas y proyectó 14.606 MiB frente al límite incremental
+de 14.336 MiB. La repetición usa menos capas en GPU y conserva los
+mismos casos, contexto y presupuesto. Los recibos se guardan por separado,
+en `extended/profile-results` y `extended/profile-results-explicit`
+en el directorio de la prueba.
+
 ### Memoria observada en texto a 8K
 
-Proyección de los picos medidos en la RTX 4090 sobre presupuestos incrementales que reservan 2 GiB. Se usa una ventana completa por variante y, para Qwen3.8, la repetición con cobertura completa. La columna indica en qué presupuesto entró la colocación observada. Las pruebas con colocación ajustada, otros contextos y ASR concurrente siguen pendientes.
+Proyección de los picos medidos en la RTX 4090 sobre presupuestos incrementales que reservan 2 GiB. Se usa una ventana completa por variante y, para Qwen3.8, la repetición con cobertura completa. La columna indica en qué presupuesto entró la colocación observada. La sección de coexistencia registra los resultados físicos a 8K y 32K. Sigue pendiente la corrida con colocación ajustada.
 
 | Variante | Pico incremental | Primer perfil compatible con el pico observado |
 |---|---:|---:|
@@ -592,6 +638,30 @@ A las 14:28:47 UTC, la sesión local de GAMESTATION confirmó que la espera orig
 La referencia de traducción de Qwen3.6 terminó los 60 casos con 11 respuestas completas y 49 truncamientos. Los 20 casos FLORES se truncaron. Los 11 completos provinieron de los 40 sintéticos. Con esta configuración, el problema de entrega se observó en ambos sentidos de traducción. El resultado no mide la calidad que podría obtenerse tras ajustar la configuración. [Diseño para combinar rutas por tarea, MoE y especialización](local-inference-performance-and-specialization.md#combining-task-routing-moe-and-activation-steering).
 
 El p95 por intento FLORES fue 12,062 s de ES→EN y 11,172 s de EN→ES, con cero respuestas completas. En los sintéticos, el p95 entre completadas fue 9,875 s (6/20) y 8,391 s (5/20); el p95 de todos los intentos fue 11,265 s en ambos sentidos. Este desglose evita que la latencia de los pocos casos completos oculte el coste de intentos truncados.
+
+### Diagnóstico pareado de Qwen3.6 en visión
+
+Con el mismo checkpoint, contexto 8K, 32/41 capas CUDA y los mismos 13
+casos visuales, Qwen3.6 entregó 13/13 respuestas con razonamiento
+desactivado y límite de 768 tokens, y 13/13 con razonamiento activo
+y límite de 1.536 tokens. La calidad pasó de 4/13 a 13/13. Los dos
+ajustes cambiaron juntos, así que el pareo mide el efecto de la
+configuración completa. Esta tanda está seleccionada para diagnosticar
+fallas previas. El puntaje ChartQA/OCRBench de la configuración de
+referencia se conserva en el cuadro. Recibos en
+`extended/reasoning-results`.
+
+### Recuperación de traducción de Qwen3.6
+
+Al desactivar razonamiento con el mismo límite de 768 tokens,
+Qwen3.6 entregó texto en 60/60 casos. La configuración inicial había
+truncado los mismos 60. Con SacreBLEU 2.5.1 obtuvo chrF++ de FLORES
+58,12 ES→EN y 51,87 EN→ES. Los p95 fueron 1,469 y 0,890 s.
+En el conjunto sintético de HiDock obtuvo 97,77 y 93,97 en las
+mismas direcciones. El pareo se guarda en
+`.diagnostics/glimmer15/analysis/qwen36-disabled-baseline.json`.
+La configuración de 1.536 tokens con razonamiento se mide aparte.
+El cambio recupera la entrega en traducción y queda acotado a esa tarea.
 
 ### Qwen3.6 en herramientas simuladas
 
